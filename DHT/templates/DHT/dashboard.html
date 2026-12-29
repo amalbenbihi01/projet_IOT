@@ -1,0 +1,314 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cold Chain Monitoring — Tableau de bord</title>
+    <link rel="stylesheet" href="{% static 'DHT/css/dashboard.css' %}">
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" defer></script>
+    <script src="{% static 'DHT/js/dashboard.js' %}" defer></script>
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-brand">
+            <div class="brand-mark" aria-hidden="true">CC</div>
+            <div>
+                <h1>Cold Chain Monitoring</h1>
+                <p class="subtitle">Surveillance thermique médicale (2–8 °C)</p>
+            </div>
+        </div>
+
+        <div class="topbar-controls">
+            <label class="control-group">
+                <span>Réfrigérateur</span>
+                <select id="refrigerator-select" aria-label="Sélectionner un réfrigérateur"></select>
+            </label>
+
+            <label class="control-group">
+                <span>Période</span>
+                <select id="range-select" aria-label="Sélectionner une période">
+                    <option value="all" selected>Tout l'historique</option>
+                    <option value="1h">Dernière heure</option>
+                    <option value="24h">Dernières 24 h</option>
+                    <option value="7d">7 derniers jours</option>
+                    <option value="30d">30 derniers jours</option>
+                </select>
+            </label>
+
+            <button type="button" id="refresh-btn" class="btn btn-secondary">Actualiser</button>
+
+            <div class="auth-bar">
+                <span id="auth-status-text" class="auth-pill">Visiteur</span>
+                <button type="button" id="open-login-btn" class="btn btn-primary">Connexion</button>
+                <button type="button" id="logout-btn" class="btn btn-outline hidden">Déconnexion</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <div id="global-feedback" class="feedback hidden" role="status" aria-live="polite"></div>
+
+        <!-- Indicateurs principaux -->
+        <section class="kpi-grid" aria-label="Indicateurs principaux">
+            <article class="card kpi-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">Température actuelle</span>
+                    <span id="kpi-temp-badge" class="badge badge-neutral">Aucune donnée</span>
+                </div>
+                <div id="kpi-temp-value" class="kpi-value">-- °C</div>
+                <div id="kpi-temp-range" class="kpi-meta">Plage autorisée : 2.0 °C – 8.0 °C</div>
+            </article>
+
+            <article class="card kpi-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">Humidité actuelle</span>
+                    <span id="kpi-sensor-uid" class="badge badge-neutral">Capteur --</span>
+                </div>
+                <div id="kpi-humidity-value" class="kpi-value">-- %</div>
+                <div id="kpi-fridge-name" class="kpi-meta">Réfrigérateur : --</div>
+            </article>
+
+            <article class="card kpi-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">État du réfrigérateur</span>
+                    <span id="kpi-status-badge" class="badge badge-neutral">NO_DATA</span>
+                </div>
+                <div id="kpi-status-label" class="kpi-value kpi-value-sm">En attente de mesure</div>
+                <div id="kpi-last-date" class="kpi-meta">Dernière mesure : --</div>
+            </article>
+
+            <article class="card kpi-card">
+                <div class="kpi-header">
+                    <span class="kpi-label">Prédiction IA (+15 min)</span>
+                    <span id="kpi-prediction-badge" class="badge badge-neutral">Indisponible</span>
+                </div>
+                <div id="kpi-prediction-value" class="kpi-value kpi-value-sm">Non disponible</div>
+                <div id="kpi-prediction-meta" class="kpi-meta">Modèle Random Forest non activé</div>
+            </article>
+        </section>
+
+        <!-- Incident actif et actions opérateurs -->
+        <section class="card incident-section" aria-label="Incident actif">
+            <div class="section-header">
+                <h2>Incident actif</h2>
+                <span id="incident-status-badge" class="badge badge-ok">Aucun incident ouvert</span>
+            </div>
+
+            <div id="no-open-incident" class="empty-banner">
+                Aucun incident ouvert pour ce réfrigérateur. La surveillance est nominale.
+            </div>
+
+            <div id="open-incident-panel" class="hidden">
+                <div class="incident-metrics">
+                    <div class="metric-item">
+                        <span class="metric-label">Identifiant</span>
+                        <strong id="inc-id">#--</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Type d'anomalie</span>
+                        <strong id="inc-severity">--</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Statut</span>
+                        <strong id="inc-status">--</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Durée dynamique</span>
+                        <strong id="inc-duration">--:--:--</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Température min.</span>
+                        <strong id="inc-min-temp">-- °C</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Température max.</span>
+                        <strong id="inc-max-temp">-- °C</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Déclenchement</span>
+                        <strong id="inc-trigger-temp">-- °C</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Mesures hors plage</span>
+                        <strong id="inc-count">0</strong>
+                    </div>
+                </div>
+
+                <div class="incident-columns">
+                    <div class="incident-box">
+                        <h3>Prises en charge (ACK)</h3>
+                        <p id="ack-auth-hint" class="muted-text">Connectez-vous pour effectuer un ACK.</p>
+                        <form id="ack-form" class="inline-form hidden">
+                            <input
+                                type="text"
+                                id="ack-note-input"
+                                maxlength="255"
+                                placeholder="Note de prise en charge (facultative)"
+                                aria-label="Note de prise en charge"
+                            >
+                            <button type="submit" class="btn btn-primary">Acquitter (ACK)</button>
+                        </form>
+                        <ul id="ack-list" class="history-list"></ul>
+                    </div>
+
+                    <div class="incident-box">
+                        <h3>Commentaires opérateurs</h3>
+                        <p id="comment-auth-hint" class="muted-text">Connectez-vous pour ajouter un commentaire.</p>
+                        <form id="comment-form" class="stack-form hidden">
+                            <textarea
+                                id="comment-content-input"
+                                rows="2"
+                                placeholder="Ajouter une observation technique..."
+                                aria-label="Contenu du commentaire"
+                                required
+                            ></textarea>
+                            <button type="submit" class="btn btn-secondary">Ajouter un commentaire</button>
+                        </form>
+                        <ul id="comment-list" class="history-list"></ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Graphiques Apache ECharts -->
+        <section class="card charts-section" aria-label="Graphiques historiques">
+            <div class="section-header">
+                <div>
+                    <h2>Évolution Température &amp; Humidité</h2>
+                    <p id="chart-period-label" class="muted-text">Période : Tout l'historique (molette ou curseur pour zoomer)</p>
+                </div>
+                <div class="button-row">
+                    <button type="button" id="export-png-temp-btn" class="btn btn-outline">PNG Température</button>
+                    <button type="button" id="export-png-hum-btn" class="btn btn-outline">PNG Humidité</button>
+                    <a id="export-csv-btn" href="/api/measurements/export/csv/" class="btn btn-primary">Exporter CSV</a>
+                </div>
+            </div>
+
+            <div id="charts-empty" class="empty-banner hidden">
+                Aucune mesure disponible pour la période sélectionnée.
+            </div>
+
+            <div class="charts-grid">
+                <div class="chart-wrapper">
+                    <h3>Température (°C) — Limites configurées</h3>
+                    <div id="temp-chart" class="chart-canvas"></div>
+                </div>
+                <div class="chart-wrapper">
+                    <h3>Humidité (%)</h3>
+                    <div id="humidity-chart" class="chart-canvas"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Historique et archivage des incidents -->
+        <section class="card" aria-label="Historique des incidents">
+            <div class="section-header">
+                <h2>Historique des incidents</h2>
+                <label class="control-group">
+                    <span>Statut</span>
+                    <select id="incident-status-filter" aria-label="Filtrer les incidents par statut">
+                        <option value="">Tous</option>
+                        <option value="OPEN">Ouverts (OPEN)</option>
+                        <option value="CLOSED">Fermés (CLOSED)</option>
+                        <option value="ARCHIVED">Archivés (ARCHIVED)</option>
+                    </select>
+                </label>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Anomalie</th>
+                            <th>Statut</th>
+                            <th>Ouverture</th>
+                            <th>Durée</th>
+                            <th>Min / Max</th>
+                            <th>ACK / Comm.</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="incidents-table-body">
+                        <tr><td colspan="8" class="empty-cell">Chargement...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <div id="selected-incident-detail" class="incident-detail-box hidden">
+                <div class="section-header">
+                    <h3 id="detail-incident-title">Détails de l'incident</h3>
+                    <button type="button" id="close-detail-btn" class="btn btn-outline">Fermer</button>
+                </div>
+                <div class="incident-columns">
+                    <div class="incident-box">
+                        <h4>ACK enregistrés</h4>
+                        <ul id="detail-ack-list" class="history-list"></ul>
+                    </div>
+                    <div class="incident-box">
+                        <h4>Commentaires</h4>
+                        <form id="detail-comment-form" class="stack-form hidden">
+                            <textarea
+                                id="detail-comment-input"
+                                rows="2"
+                                placeholder="Ajouter un commentaire sur cet incident..."
+                                required
+                            ></textarea>
+                            <button type="submit" class="btn btn-secondary">Commenter</button>
+                        </form>
+                        <ul id="detail-comment-list" class="history-list"></ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Historique des mesures -->
+        <section class="card" aria-label="Historique des mesures">
+            <div class="section-header">
+                <h2>Historique des mesures</h2>
+                <span id="measurements-count-label" class="muted-text">0 mesure</span>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Date</th>
+                            <th>Réfrigérateur</th>
+                            <th>Capteur</th>
+                            <th>Température (°C)</th>
+                            <th>Humidité (%)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="measurements-table-body">
+                        <tr><td colspan="5" class="empty-cell">Chargement...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <!-- Modale de connexion -->
+    <div id="login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+        <div class="modal-card">
+            <div class="section-header">
+                <h2 id="login-modal-title">Connexion opérateur</h2>
+                <button type="button" id="close-login-btn" class="btn btn-outline" aria-label="Fermer">✕</button>
+            </div>
+            <form id="login-form" class="stack-form">
+                <label class="field-label">
+                    <span>Identifiant</span>
+                    <input type="text" id="login-username" autocomplete="username" required>
+                </label>
+                <label class="field-label">
+                    <span>Mot de passe</span>
+                    <input type="password" id="login-password" autocomplete="current-password" required>
+                </label>
+                <div id="login-error" class="form-error hidden" role="alert"></div>
+                <button type="submit" class="btn btn-primary">Se connecter</button>
+            </form>
+        </div>
+    </div>
+</body>
+</html>

@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -19,16 +20,79 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
+def _get_bool_env(name, default):
+    raw = (os.environ.get(name) or '').strip().lower()
+    if not raw:
+        return default
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    raise ImproperlyConfigured(
+        f"Valeur booléenne invalide pour la variable d'environnement '{name}'."
+    )
+
+
+def _get_csv_env(name, default):
+    raw = (os.environ.get(name) or '').strip()
+    if not raw:
+        return list(default)
+    items = [item.strip() for item in raw.split(',') if item.strip()]
+    return items if items else list(default)
+
+
+def _get_int_env(name, default, *, min_value=None):
+    raw = (os.environ.get(name) or '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ImproperlyConfigured(
+            f"Valeur entière invalide pour la variable d'environnement '{name}'."
+        ) from exc
+    if min_value is not None and value < min_value:
+        raise ImproperlyConfigured(
+            f"La variable d'environnement '{name}' doit être supérieure ou égale à {min_value}."
+        )
+    return value
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or 'django-insecure-dev-key-change-in-production'
-
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = _get_bool_env('DJANGO_DEBUG', True)
 
-ALLOWED_HOSTS = ['*']
+# SECURITY WARNING: keep the secret key used in production secret!
+_DEV_INSECURE_SECRET_KEY = 'django-insecure-dev-key-change-in-production'
+_raw_secret_key = (os.environ.get('DJANGO_SECRET_KEY') or '').strip()
+if not DEBUG and (not _raw_secret_key or _raw_secret_key.startswith('django-insecure-')):
+    raise ImproperlyConfigured(
+        "La variable d'environnement 'DJANGO_SECRET_KEY' est obligatoire et ne doit pas "
+        "utiliser une valeur 'django-insecure-' lorsque DJANGO_DEBUG=False."
+    )
+SECRET_KEY = _raw_secret_key or _DEV_INSECURE_SECRET_KEY
+
+ALLOWED_HOSTS = _get_csv_env('DJANGO_ALLOWED_HOSTS', ['127.0.0.1', 'localhost'])
+CSRF_TRUSTED_ORIGINS = _get_csv_env('DJANGO_CSRF_TRUSTED_ORIGINS', [])
+
+DJANGO_HTTPS_ENABLED = _get_bool_env('DJANGO_HTTPS_ENABLED', False)
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = False
+
+if DJANGO_HTTPS_ENABLED:
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_HSTS_SECONDS = _get_int_env('DJANGO_SECURE_HSTS_SECONDS', 0, min_value=0)
+else:
+    SECURE_SSL_REDIRECT = False
+    SESSION_COOKIE_SECURE = False
+    CSRF_COOKIE_SECURE = False
+    SECURE_PROXY_SSL_HEADER = None
+    SECURE_HSTS_SECONDS = 0
 
 
 # Application definition
@@ -119,7 +183,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 
 # Email
@@ -139,7 +204,26 @@ MAILERS = {
 }
 
 DEFAULT_FROM_EMAIL = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_TECHNICIAN = os.environ.get('EMAIL_TECHNICIAN', '')
+EMAIL_MANAGER = os.environ.get('EMAIL_MANAGER', '')
+EMAIL_CEO = os.environ.get('EMAIL_CEO', '')
 
 # Telegram
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '')
+TELEGRAM_TECHNICIAN_CHAT_ID = os.environ.get('TELEGRAM_TECHNICIAN_CHAT_ID', '')
+TELEGRAM_MANAGER_CHAT_ID = os.environ.get('TELEGRAM_MANAGER_CHAT_ID', '')
+TELEGRAM_CEO_CHAT_ID = os.environ.get('TELEGRAM_CEO_CHAT_ID', '')
+
+# Cold Chain — fréquence nominale d'envoi et modèle IA C1
+MEASUREMENT_INTERVAL_MINUTES = _get_int_env('MEASUREMENT_INTERVAL_MINUTES', 20, min_value=1)
+ML_MODEL_C1_PATH = BASE_DIR / 'DHT' / 'ml' / 'rf_temp_15m_c1.joblib'
+
+
+# Prototype MQTT / Mosquitto
+MQTT_BROKER_HOST = (os.environ.get('MQTT_BROKER_HOST') or '').strip() or '127.0.0.1'
+MQTT_BROKER_PORT = _get_int_env('MQTT_BROKER_PORT', 1883)
+MQTT_TOPIC = (os.environ.get('MQTT_TOPIC') or '').strip() or 'coldchain/measurements'
+MQTT_QOS = _get_int_env('MQTT_QOS', 0)
+MQTT_KEEPALIVE = _get_int_env('MQTT_KEEPALIVE', 60)
+MQTT_CLIENT_ID = (os.environ.get('MQTT_CLIENT_ID') or '').strip() or 'coldchain-django-subscriber'
