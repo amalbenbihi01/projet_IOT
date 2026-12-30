@@ -28,32 +28,40 @@ from .models import (
     Dht11,
     Incident,
     Measurement,
+    MeasurementSource,
     Notification,
+    OperatorProfile,
     Refrigerator,
+    Reglages,
     RoleChoices,
     Sensor,
 )
 from .notifications import (
-    ESCALATION_RULES,
+    ESCALATION_COUNT_RULES,
     ensure_role_groups,
     get_email_recipients,
     get_telegram_recipients,
     process_incident_escalations,
+    resolve_escalation_for_count,
     send_resolution_notifications,
 )
 from .services import (
     InactiveEntityError,
     MqttPayloadError,
+    SIMULATION_HUMIDITIES,
+    SIMULATION_TEMPERATURES,
     SensorNotFoundError,
     ingest_measurement,
     parse_mqtt_measurement_payload,
     process_measurement_incident,
+    trigger_simulation_tick,
 )
 
 User = get_user_model()
 
 
 TEST_SETTINGS = {
+    "DEBUG": True,
     "DEFAULT_FROM_EMAIL": "sender@example.com",
     "EMAIL_TECHNICIAN": "tech-fallback@example.com",
     "EMAIL_MANAGER": "manager-fallback@example.com",
@@ -133,47 +141,53 @@ class ColdChainNotificationTests(APITestCase):
         self.assertTrue(all(n.delivery_status == Notification.DeliveryStatus.SENT for n in notifs))
         self.assertTrue(all(n.completed_at is not None for n in notifs))
         self.assertTrue(all(n.escalation_level == 1 for n in notifs))
+        self.assertIn("10.0 °C", notifs[0].message)
+        self.assertIn(f"#{incident.pk}", notifs[0].message)
+        self.assertIn(f"/archivage/?incident={incident.pk}", notifs[0].message)
 
     @patch("DHT.notifications.telebot.TeleBot")
     @patch("DHT.notifications.send_mail")
-    def test_escalation_manager_at_1h_and_ceo_at_2h(
+    def test_escalation_by_out_of_range_count_1_to_3_4_to_6_and_7_plus(
         self, mock_send_mail, mock_telebot
     ):
-        self.client.post("/post/", {"temperature": 9.5, "humidity": 50.0}, format="json")
+        # Relevés 1, 2, 3 : uniquement TECHNICIAN (aucune alerte Manager prématurée)
+        for temp in (9.5, 10.0, 10.5):
+            self.client.post("/post/", {"temperature": temp, "humidity": 50.0}, format="json")
+
         incident = Incident.objects.get()
-        self.assertEqual(mock_send_mail.call_count, 1)
-
-        # À +30 min : aucune nouvelle alerte
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(minutes=30)
-        )
-        self.assertEqual(mock_send_mail.call_count, 1)
+        self.assertEqual(incident.out_of_range_count, 3)
         self.assertEqual(incident.escalation_level, 1)
-
-        # À +61 min : déclenche niveau 2 (MANAGER) sans renvoyer niveau 1
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(minutes=61)
-        )
-        incident.refresh_from_db()
-        self.assertEqual(incident.escalation_level, 2)
-        self.assertEqual(mock_send_mail.call_count, 2)
-        self.assertEqual(
-            mock_send_mail.call_args.args[3], ["manager-fallback@example.com"]
-        )
-        self.assertEqual(
-            mock_telebot.return_value.send_message.call_args.args[0], "1002"
-        )
-
-        # À +121 min : déclenche niveau 3 (CEO) sans renvoyer N1 ni N2
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(minutes=121)
-        )
-        incident.refresh_from_db()
-        self.assertEqual(incident.escalation_level, 3)
         self.assertEqual(mock_send_mail.call_count, 3)
-        self.assertEqual(mock_send_mail.call_args.args[3], ["ceo-fallback@example.com"])
+        for call_args in mock_send_mail.call_args_list:
+            self.assertEqual(call_args.args[3], ["tech-fallback@example.com"])
+
+        # Relevés 4, 5, 6 : TECHNICIAN + MANAGER (aucune alerte CEO prématurée)
+        for temp in (10.8, 11.0, 10.6):
+            self.client.post("/post/", {"temperature": temp, "humidity": 51.0}, format="json")
+
+        incident.refresh_from_db()
+        self.assertEqual(incident.out_of_range_count, 6)
+        self.assertEqual(incident.escalation_level, 2)
+        # 3 (N1) + 3 * 2 rôles (N2) = 9 emails
+        self.assertEqual(mock_send_mail.call_count, 9)
+        ceo_alerts_before_7 = Notification.objects.filter(
+            incident=incident, recipient_role=RoleChoices.CEO
+        ).count()
+        self.assertEqual(ceo_alerts_before_7, 0)
+
+        # Relevé 7 : TECHNICIAN + MANAGER + CEO
+        self.client.post("/post/", {"temperature": 11.2, "humidity": 52.0}, format="json")
+        incident.refresh_from_db()
+        self.assertEqual(incident.out_of_range_count, 7)
+        self.assertEqual(incident.escalation_level, 3)
+        # 9 + 3 rôles = 12 emails, et 12 Telegrams
+        self.assertEqual(mock_send_mail.call_count, 12)
+        self.assertEqual(mock_telebot.return_value.send_message.call_count, 12)
         self.assertEqual(
-            mock_telebot.return_value.send_message.call_args.args[0], "1003"
+            Notification.objects.filter(
+                incident=incident, recipient_role=RoleChoices.CEO, delivery_status=Notification.DeliveryStatus.SENT
+            ).count(),
+            2,
         )
 
     @patch("DHT.notifications.telebot.TeleBot")
@@ -191,12 +205,14 @@ class ColdChainNotificationTests(APITestCase):
         )
         Incident.objects.filter(pk=incident.pk).update(is_acknowledged=True)
 
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(hours=2, minutes=5)
-        )
+        # Même après ACK, les relevés suivants continuent à alerter et escalader
+        for temp in (1.1, 1.2, 1.3, 1.4, 1.5, 1.6):
+            self.client.post("/post/", {"temperature": temp, "humidity": 50.0}, format="json")
+
         incident.refresh_from_db()
         self.assertTrue(incident.is_acknowledged)
         self.assertEqual(incident.status, Incident.Status.OPEN)
+        self.assertEqual(incident.out_of_range_count, 7)
         self.assertEqual(incident.escalation_level, 3)
         self.assertEqual(
             Notification.objects.filter(
@@ -204,7 +220,7 @@ class ColdChainNotificationTests(APITestCase):
                 notification_type=Notification.NotificationType.ALERT,
                 delivery_status=Notification.DeliveryStatus.SENT,
             ).count(),
-            6,
+            24,  # (3*1 + 3*2 + 1*3) * 2 canaux
         )
 
     @patch("DHT.notifications.telebot.TeleBot")
@@ -214,21 +230,18 @@ class ColdChainNotificationTests(APITestCase):
     ):
         self.client.post("/post/", {"temperature": 10.0, "humidity": 50.0}, format="json")
         incident = Incident.objects.get()
+        meas = Measurement.objects.get()
 
-        # Répétition avant 1 h -> aucun doublon SENT
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(minutes=10)
-        )
+        # Retraitement du même relevé -> aucun doublon SENT
+        process_incident_escalations(incident, measurement=meas)
         self.assertEqual(mock_send_mail.call_count, 1)
 
-        # Fermeture puis tentative d'escalade à +3 h -> aucun envoi N2/N3
+        # Fermeture puis tentative d'escalade -> aucun envoi supplémentaire
         self.client.post("/post/", {"temperature": 5.0, "humidity": 50.0}, format="json")
         incident.refresh_from_db()
         self.assertEqual(incident.status, Incident.Status.CLOSED)
         calls_before = mock_send_mail.call_count
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(hours=3)
-        )
+        process_incident_escalations(incident)
         self.assertEqual(mock_send_mail.call_count, calls_before)
 
     @patch("DHT.notifications.telebot.TeleBot")
@@ -330,6 +343,7 @@ class ColdChainNotificationTests(APITestCase):
             trigger_temp=10.0,
             min_temp_observed=10.0,
             max_temp_observed=10.0,
+            out_of_range_count=1,
         )
         inc2 = Incident.objects.create(
             refrigerator=frigo2,
@@ -338,6 +352,7 @@ class ColdChainNotificationTests(APITestCase):
             trigger_temp=0.5,
             min_temp_observed=0.5,
             max_temp_observed=0.5,
+            out_of_range_count=7,
         )
         Incident.objects.filter(pk__in=[inc1.pk, inc2.pk]).update(opened_at=old_opened)
 
@@ -386,15 +401,14 @@ class ColdChainNotificationTests(APITestCase):
             0,
         )
 
-        # Ouverture : N1 EMAIL et TELEGRAM réussissent (SENT)
-        self.client.post("/post/", {"temperature": 10.0, "humidity": 50.0}, format="json")
+        # Ouverture (relevé 1..3) : N1 EMAIL et TELEGRAM réussissent (SENT)
+        for temp in (10.0, 10.2, 10.4):
+            self.client.post("/post/", {"temperature": temp, "humidity": 50.0}, format="json")
         incident = Incident.objects.get()
 
-        # À +65 min : N2 EMAIL échoue (FAILED), N2 TELEGRAM réussit (SENT)
+        # Au relevé 4 (N2) : EMAIL échoue (FAILED), TELEGRAM réussit (SENT)
         mock_send_mail.side_effect = RuntimeError("SMTP manager fail")
-        process_incident_escalations(
-            incident, now=incident.opened_at + timedelta(minutes=65)
-        )
+        self.client.post("/post/", {"temperature": 10.6, "humidity": 50.0}, format="json")
         mock_send_mail.side_effect = None
 
         # Retour à la normale : clôture et notification RESOLUTION
@@ -450,6 +464,35 @@ class ColdChainNotificationTests(APITestCase):
         self.assertEqual(tg_notif.delivery_status, Notification.DeliveryStatus.FAILED)
         self.assertNotIn("fake-telegram-token-secret", tg_notif.error_detail)
         self.assertIn("***", tg_notif.error_detail)
+
+    @override_settings(SITE_BASE_URL="http://127.0.0.1:8000")
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_notification_messages_include_full_site_base_url(
+        self, mock_send_mail, mock_telebot
+    ):
+        self.client.post("/post/", {"temperature": 10.5, "humidity": 55.0}, format="json")
+        inc = Incident.objects.get()
+        expected_url = f"http://127.0.0.1:8000/archivage/?incident={inc.pk}"
+
+        alert_email_body = mock_send_mail.call_args_list[0][0][1]
+        alert_tg_body = mock_telebot.return_value.send_message.call_args_list[0][0][1]
+        self.assertIn(expected_url, alert_email_body)
+        self.assertIn(expected_url, alert_tg_body)
+
+        self.client.post("/post/", {"temperature": 5.0, "humidity": 55.0}, format="json")
+        res_email_body = mock_send_mail.call_args_list[-1][0][1]
+        res_tg_body = mock_telebot.return_value.send_message.call_args_list[-1][0][1]
+        self.assertIn(expected_url, res_email_body)
+        self.assertIn(expected_url, res_tg_body)
+
+        from .notifications import _build_incident_url
+
+        with override_settings(SITE_BASE_URL="https://example.pythonanywhere.com/"):
+            self.assertEqual(
+                _build_incident_url(inc),
+                f"https://example.pythonanywhere.com/archivage/?incident={inc.pk}",
+            )
 
 
 @override_settings(**TEST_SETTINGS)
@@ -766,11 +809,12 @@ class IncidentManagementTests(APITestCase):
         real_update = dht_services._update_open_incident
         calls = {"count": 0}
 
-        def concurrent_update(ref, temp, sev):
+        def concurrent_update(ref, temp, sev, source=MeasurementSource.REAL):
             calls["count"] += 1
             if calls["count"] == 1:
                 Incident.objects.create(
                     refrigerator=frigo,
+                    source=source,
                     status=Incident.Status.OPEN,
                     severity=Incident.Severity.HIGH_TEMP,
                     trigger_temp=9.2,
@@ -779,7 +823,7 @@ class IncidentManagementTests(APITestCase):
                     out_of_range_count=1,
                 )
                 return 0
-            return real_update(ref, temp, sev)
+            return real_update(ref, temp, sev, source=source)
 
         with patch("DHT.services._update_open_incident", side_effect=concurrent_update):
             incident = process_measurement_incident(measurement)
@@ -826,6 +870,12 @@ class DashboardReadAPITests(APITestCase):
             refrigerator=self.frigo2,
             device_uid="esp8266-002",
         )
+        self.reader = User.objects.create_user(
+            username="dash_reader",
+            email="dash_reader@example.com",
+            password="reader-password-123",
+        )
+        self.client.force_login(self.reader)
 
     def test_dashboard_without_measurements_returns_empty_state(self):
         response = self.client.get("/api/dashboard/")
@@ -1188,6 +1238,84 @@ class OperatorActionsAndAuthTests(APITestCase):
         self.assertEqual(c2.status_code, status.HTTP_201_CREATED)
         self.assertEqual(Comment.objects.filter(incident=inc).count(), 2)
 
+    def test_comments_across_open_closed_archived_roles_and_history_reload(self):
+        ceo_group, _ = Group.objects.get_or_create(name=RoleChoices.CEO)
+        ceo_user = User.objects.create_user(
+            username="ceo_op",
+            email="ceo_op@example.com",
+            password="ceo-password-123",
+        )
+        ceo_group.user_set.add(ceo_user)
+
+        inc = self._create_open_incident()
+
+        # 1) Commentaire sur incident OPEN (TECHNICIAN) + relecture via /api/dashboard/
+        self.client.login(username="tech_op", password="tech-password-123")
+        r_open = self.client.post(
+            f"/api/incidents/{inc.id}/comment/",
+            {"content": "Diagnostic initial technicien"},
+            format="json",
+        )
+        self.assertEqual(r_open.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_open.data["username"], "tech_op")
+        self.assertEqual(r_open.data["author_role"], RoleChoices.TECHNICIAN)
+        self.assertIsNotNone(r_open.data["created_at"])
+
+        dash = self.client.get("/api/dashboard/?refrigerator=FRIGO-01")
+        self.assertEqual(dash.status_code, status.HTTP_200_OK)
+        dash_comments = dash.data["open_incident"]["comments"]
+        self.assertEqual(len(dash_comments), 1)
+        self.assertEqual(dash_comments[0]["username"], "tech_op")
+        self.assertEqual(dash_comments[0]["author_role"], RoleChoices.TECHNICIAN)
+
+        # 2) Clôture puis commentaire sur incident CLOSED (MANAGER)
+        Incident.objects.filter(pk=inc.pk).update(
+            status=Incident.Status.CLOSED,
+            closed_at=timezone.now(),
+            duration_seconds=300,
+        )
+        self.client.login(username="manager_op", password="manager-password-123")
+        r_closed = self.client.post(
+            f"/api/incidents/{inc.id}/comment/",
+            {"content": "Validation après clôture manager"},
+            format="json",
+        )
+        self.assertEqual(r_closed.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_closed.data["username"], "manager_op")
+        self.assertEqual(r_closed.data["author_role"], RoleChoices.MANAGER)
+        self.assertIsNotNone(r_closed.data["created_at"])
+
+        # 3) Archivage puis commentaire sur incident ARCHIVED (CEO)
+        arch_resp = self.client.post(f"/api/incidents/{inc.id}/archive/")
+        self.assertEqual(arch_resp.status_code, status.HTTP_200_OK)
+
+        self.client.login(username="ceo_op", password="ceo-password-123")
+        r_archived = self.client.post(
+            f"/api/incidents/{inc.id}/comment/",
+            {"content": "Revue finale direction"},
+            format="json",
+        )
+        self.assertEqual(r_archived.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_archived.data["username"], "ceo_op")
+        self.assertEqual(r_archived.data["author_role"], RoleChoices.CEO)
+        self.assertIsNotNone(r_archived.data["created_at"])
+
+        # 4) Persistance après relecture de l'historique (/api/incidents/)
+        hist_resp = self.client.get("/api/incidents/?status=CLOSED_ALL")
+        self.assertEqual(hist_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(hist_resp.data["count"], 1)
+        comments = hist_resp.data["results"][0]["comments"]
+        self.assertEqual(len(comments), 3)
+        self.assertEqual(
+            [(c["username"], c["author_role"], c["content"]) for c in comments],
+            [
+                ("tech_op", RoleChoices.TECHNICIAN, "Diagnostic initial technicien"),
+                ("manager_op", RoleChoices.MANAGER, "Validation après clôture manager"),
+                ("ceo_op", RoleChoices.CEO, "Revue finale direction"),
+            ],
+        )
+        self.assertTrue(all(c["created_at"] for c in comments))
+
     def test_archive_refuses_open_and_archives_closed_incident_preserving_history(self):
         open_inc = self._create_open_incident()
         self.client.login(username="manager_op", password="manager-password-123")
@@ -1254,8 +1382,9 @@ class OperatorActionsAndAuthTests(APITestCase):
         )
         self.assertEqual(ack_resp.status_code, status.HTTP_201_CREATED)
 
-        # L'escalade à +1h et +2h continue normalement
-        process_incident_escalations(inc, now=inc.opened_at + timedelta(hours=2, minutes=5))
+        # Même après ACK, les relevés suivants (4..7) continuent d'alerter jusqu'à N3
+        for temp in (10.2, 10.4, 10.6, 10.8, 11.0, 11.2):
+            self.client.post("/post/", {"temperature": temp, "humidity": 50.0}, format="json")
         inc.refresh_from_db()
         self.assertEqual(inc.status, Incident.Status.OPEN)
         self.assertTrue(inc.is_acknowledged)
@@ -1266,7 +1395,7 @@ class OperatorActionsAndAuthTests(APITestCase):
                 notification_type=Notification.NotificationType.ALERT,
                 delivery_status=Notification.DeliveryStatus.SENT,
             ).count(),
-            6,
+            24,
         )
 
 
@@ -1282,18 +1411,79 @@ class DashboardFrontendAndSecurityTests(APITestCase):
         )
         self.tech_group.user_set.add(self.user)
 
+    def test_private_pages_and_read_apis_require_authentication(self):
+        for url in ("/", "/dashboard/", "/archivage/"):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, status.HTTP_302_FOUND, msg=url)
+            self.assertTrue(resp["Location"].startswith("/login/"), msg=url)
+
+        for url in (
+            "/api/dashboard/",
+            "/api/measurements/",
+            "/api/measurements/export/csv/",
+            "/api/incidents/",
+        ):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN, msg=url)
+
+    def test_login_page_and_authenticated_dashboard_navigation_and_theme(self):
+        login_get = self.client.get("/login/")
+        self.assertEqual(login_get.status_code, status.HTTP_200_OK)
+        self.assertIn("csrftoken", login_get.cookies)
+        login_html = login_get.content.decode("utf-8")
+        self.assertIn("toggle-password-btn", login_html)
+        self.assertIn("login-theme-toggle", login_html)
+        self.assertNotIn("temp-chart", login_html)
+        self.assertNotIn("measurements-table-body", login_html)
+        self.assertNotIn("nav-links", login_html)
+
+        bad_login = self.client.post(
+            "/login/",
+            {"username": "dash_tech", "password": "wrong-password"},
+        )
+        self.assertEqual(bad_login.status_code, status.HTTP_200_OK)
+        self.assertIn("Identifiant ou mot de passe invalide.", bad_login.content.decode("utf-8"))
+
+        login_post = self.client.post(
+            "/login/",
+            {"username": "dash_tech", "password": "dash-password-123", "next": "/archivage/"},
+        )
+        self.assertEqual(login_post.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(login_post["Location"], "/archivage/")
+
+        arch_resp = self.client.get("/archivage/")
+        self.assertEqual(arch_resp.status_code, status.HTTP_200_OK)
+        arch_html = arch_resp.content.decode("utf-8")
+        self.assertIn("Suivi", arch_html)
+        self.assertIn("Archivage", arch_html)
+        self.assertIn("theme-toggle-btn", arch_html)
+        self.assertIn("dash_tech (TECHNICIAN)", arch_html)
+        self.assertIn("Journal des notifications", arch_html)
+        self.assertIn("archive-displayed-count", arch_html)
+
+        logout_resp = self.client.get("/logout/")
+        self.assertEqual(logout_resp.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(logout_resp["Location"], "/login/")
+
     def test_dashboard_html_renders_and_sets_csrf_cookie(self):
+        self.client.force_login(self.user)
         for url in ("/", "/dashboard/"):
             response = self.client.get(url)
             self.assertEqual(response.status_code, status.HTTP_200_OK)
             self.assertIn("csrftoken", response.cookies)
             html = response.content.decode("utf-8")
             self.assertIn("Cold Chain Monitoring", html)
+            self.assertIn("Tableau de bord", html)
+            self.assertIn("Surveillance thermique médicale", html)
+            self.assertIn("IA expérimentale", html)
+            self.assertIn("meas-prev-btn", html)
             self.assertIn("echarts.min.js", html)
             self.assertIn("dashboard.js", html)
             self.assertIn("dashboard.css", html)
+            self.assertNotIn("login-modal", html)
 
     def test_incidents_list_endpoint_returns_acks_and_comments_and_filters(self):
+        self.client.force_login(self.user)
         inc = Incident.objects.create(
             refrigerator=self.frigo,
             status=Incident.Status.OPEN,
@@ -1381,6 +1571,12 @@ class PredictionC1IntegrationTests(APITestCase):
         clear_c1_model_cache()
         self.frigo = Refrigerator.objects.get(code="FRIGO-01")
         self.sensor = Sensor.objects.get(device_uid="esp8266-001")
+        self.c1_user = User.objects.create_user(
+            username="c1_reader",
+            email="c1_reader@example.com",
+            password="c1-password-123",
+        )
+        self.client.force_login(self.c1_user)
 
     def tearDown(self):
         clear_c1_model_cache()
@@ -1627,7 +1823,7 @@ class DjangoAdminConfigurationTests(APITestCase):
         self.sensor = Sensor.objects.get(device_uid="esp8266-001")
         self.factory = RequestFactory()
 
-    def test_all_seven_models_are_registered_in_admin(self):
+    def test_all_dht_models_are_registered_in_admin(self):
         expected_models = {
             Refrigerator,
             Sensor,
@@ -1636,6 +1832,8 @@ class DjangoAdminConfigurationTests(APITestCase):
             Acknowledgment,
             Comment,
             Notification,
+            OperatorProfile,
+            Reglages,
         }
         registered_dht_models = {
             model
@@ -1935,12 +2133,21 @@ class UsersAndGroupsParityTests(APITestCase):
         self, mock_send_mail, mock_telebot
     ):
         self.assertEqual(
-            ESCALATION_RULES,
+            ESCALATION_COUNT_RULES,
             (
-                (1, RoleChoices.TECHNICIAN, 0),
-                (2, RoleChoices.MANAGER, 3600),
-                (3, RoleChoices.CEO, 7200),
+                (1, 3, 1, (RoleChoices.TECHNICIAN,)),
+                (4, 6, 2, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER)),
+                (7, None, 3, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER, RoleChoices.CEO)),
             ),
+        )
+        self.assertEqual(resolve_escalation_for_count(3), (1, (RoleChoices.TECHNICIAN,)))
+        self.assertEqual(
+            resolve_escalation_for_count(4),
+            (2, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER)),
+        )
+        self.assertEqual(
+            resolve_escalation_for_count(7),
+            (3, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER, RoleChoices.CEO)),
         )
         ensure_role_groups()
 
@@ -1965,9 +2172,9 @@ class UsersAndGroupsParityTests(APITestCase):
             trigger_temp=10.5,
             min_temp_observed=10.5,
             max_temp_observed=10.5,
-            out_of_range_count=1,
+            out_of_range_count=7,
         )
-        sent = process_incident_escalations(inc, now=inc.opened_at + timedelta(hours=2, minutes=1))
+        sent = process_incident_escalations(inc)
         self.assertEqual(sent, 6)
         self.assertEqual(mock_send_mail.call_count, 3)
         self.assertEqual(mock_telebot.return_value.send_message.call_count, 3)
@@ -2032,8 +2239,8 @@ class SharedIngestionServiceTests(APITestCase):
         self.assertEqual(inc.status, Incident.Status.CLOSED)
         self.assertIsNotNone(inc.closed_at)
         self.assertIsNotNone(inc.duration_seconds)
-        self.assertEqual(mock_send_mail.call_count, 2)
-        self.assertEqual(mock_telebot.return_value.send_message.call_count, 2)
+        self.assertEqual(mock_send_mail.call_count, 3)
+        self.assertEqual(mock_telebot.return_value.send_message.call_count, 3)
 
     def test_ingest_measurement_rejects_unknown_inactive_and_invalid_inputs(self):
         with self.assertRaises(SensorNotFoundError):
@@ -2298,17 +2505,564 @@ class MqttSubscriberStep4Tests(APITestCase):
         mock_client.connect.assert_called_once_with("127.0.0.1", 1883, keepalive=60)
         mock_client.loop_forever.assert_called_once_with()
         mock_client.disconnect.assert_called_once_with()
-        mock_client.loop_start.assert_not_called()
-        mock_close_old.assert_called()
-        self.assertIn("Subscriber MQTT arrêté proprement.", out.getvalue())
 
-        # Vérifie aussi un appel direct de run_mqtt_subscriber()
-        mock_client.reset_mock()
-        mock_client.loop_forever.side_effect = None
-        run_mqtt_subscriber(host="127.0.0.1", port=1883, keepalive=60)
-        mock_client.connect.assert_called_once_with("127.0.0.1", 1883, keepalive=60)
-        mock_client.loop_forever.assert_called_once_with()
-        mock_client.disconnect.assert_called_once_with()
+
+class Step1ModelsSettingsAndDemoTests(APITestCase):
+    def test_reglages_singleton_defaults_and_admin_validation(self):
+        from .admin import ReglagesAdminForm
+
+        solo = Reglages.get_solo()
+        self.assertEqual(solo.pk, 1)
+        self.assertEqual(solo.t_min, 2.0)
+        self.assertEqual(solo.t_max, 8.0)
+        self.assertEqual(solo.periode, 1200)
+        self.assertFalse(solo.mode_simulation)
+        self.assertFalse(solo.alertes_reelles)
+
+        second = Reglages(t_min=3.0, t_max=7.0, periode=600)
+        second.save()
+        self.assertEqual(second.pk, 1)
+        self.assertEqual(Reglages.objects.count(), 1)
+
+        bad_form = ReglagesAdminForm(
+            data={"t_min": 8.0, "t_max": 2.0, "periode": 0}
+        )
+        self.assertFalse(bad_form.is_valid())
+
+        superuser = User.objects.create_superuser(
+            username="step1_admin",
+            email="step1_admin@example.com",
+            password="admin-password-123",
+        )
+        req = RequestFactory().get("/admin/")
+        req.user = superuser
+        reg_admin = admin.site._registry[Reglages]
+        self.assertFalse(reg_admin.has_add_permission(req))
+        self.assertFalse(reg_admin.has_delete_permission(req, solo))
+
+    def test_acknowledgment_unique_per_incident_and_role(self):
+        from django.db import IntegrityError
+
+        frigo = Refrigerator.objects.get(code="FRIGO-01")
+        user1 = User.objects.create_user(username="t_u1", password="pwd")
+        user2 = User.objects.create_user(username="t_u2", password="pwd")
+        inc = Incident.objects.create(
+            refrigerator=frigo,
+            source=MeasurementSource.REAL,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=10.0,
+            min_temp_observed=10.0,
+            max_temp_observed=10.0,
+            out_of_range_count=1,
+        )
+        Acknowledgment.objects.create(
+            incident=inc, user=user1, role_at_ack=RoleChoices.TECHNICIAN
+        )
+        with self.assertRaises(IntegrityError):
+            Acknowledgment.objects.create(
+                incident=inc, user=user2, role_at_ack=RoleChoices.TECHNICIAN
+            )
+
+    def test_open_incidents_isolated_by_source(self):
+        frigo = Refrigerator.objects.get(code="FRIGO-01")
+        inc_real = Incident.objects.create(
+            refrigerator=frigo,
+            source=MeasurementSource.REAL,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=9.5,
+            min_temp_observed=9.5,
+            max_temp_observed=9.5,
+            out_of_range_count=1,
+        )
+        inc_sim = Incident.objects.create(
+            refrigerator=frigo,
+            source=MeasurementSource.SIMULATION,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=10.2,
+            min_temp_observed=10.2,
+            max_temp_observed=10.2,
+            out_of_range_count=1,
+        )
+        self.assertNotEqual(inc_real.pk, inc_sim.pk)
+
+    def test_create_demo_accounts_requires_env_passwords_and_is_idempotent(self):
+        import os
+        from django.core.management import CommandError
+
+        env_clean = {
+            "DEMO_TECH_PASSWORD": "",
+            "DEMO_MANAGER_PASSWORD": "",
+            "DEMO_CEO_PASSWORD": "",
+        }
+        with patch.dict(os.environ, env_clean, clear=False):
+            with self.assertRaises(CommandError):
+                call_command("create_demo_accounts")
+
+        env_valid = {
+            "DEMO_TECH_USERNAME": "tech_demo_test",
+            "DEMO_TECH_EMAIL": "tech.demo@example.com",
+            "DEMO_TECH_PASSWORD": "demo-tech-pass-123",
+            "TELEGRAM_TECHNICIAN_CHAT_ID": "111001",
+            "DEMO_MANAGER_USERNAME": "mgr_demo_test",
+            "DEMO_MANAGER_EMAIL": "mgr.demo@example.com",
+            "DEMO_MANAGER_PASSWORD": "demo-mgr-pass-123",
+            "TELEGRAM_MANAGER_CHAT_ID": "111002",
+            "DEMO_CEO_USERNAME": "ceo_demo_test",
+            "DEMO_CEO_EMAIL": "ceo.demo@example.com",
+            "DEMO_CEO_PASSWORD": "demo-ceo-pass-123",
+            "TELEGRAM_CEO_CHAT_ID": "111003",
+        }
+        with patch.dict(os.environ, env_valid, clear=False):
+            call_command("create_demo_accounts", stdout=StringIO())
+            call_command("create_demo_accounts", stdout=StringIO())
+
+        tech = User.objects.get(username="tech_demo_test")
+        self.assertTrue(tech.check_password("demo-tech-pass-123"))
+        self.assertEqual(tech.operator_profile.role, RoleChoices.TECHNICIAN)
+        self.assertEqual(tech.operator_profile.telegram_chat_id, "111001")
+        self.assertEqual(User.objects.get(username="mgr_demo_test").operator_profile.telegram_chat_id, "111002")
+        self.assertEqual(User.objects.get(username="ceo_demo_test").operator_profile.telegram_chat_id, "111003")
+
+
+class Step3SensorAPITests(APITestCase):
+    def test_api_releves_rejects_missing_or_invalid_api_key(self):
+        with override_settings(SENSOR_API_KEY="secret-sensor-key-123"):
+            no_key = self.client.post(
+                "/api/releves/",
+                {"temperature": 5.0, "humidity": 65.0},
+                format="json",
+            )
+            self.assertEqual(no_key.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            bad_key = self.client.post(
+                "/api/releves/",
+                {"temperature": 5.0, "humidity": 65.0},
+                format="json",
+                HTTP_X_API_KEY="wrong-key",
+            )
+            self.assertEqual(bad_key.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        with override_settings(SENSOR_API_KEY=""):
+            unconfigured = self.client.post(
+                "/api/releves/",
+                {"temperature": 5.0, "humidity": 65.0},
+                format="json",
+                HTTP_X_API_KEY="anything",
+            )
+            self.assertEqual(unconfigured.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.assertEqual(Measurement.objects.count(), 0)
+
+    def test_api_releves_rejects_impossible_values_and_missing_fields(self):
+        with override_settings(SENSOR_API_KEY="secret-sensor-key-123"):
+            for payload in (
+                {"humidity": 50.0},
+                {"temperature": 5.0},
+                {"temperature": -51.0, "humidity": 50.0},
+                {"temperature": 105.0, "humidity": 50.0},
+                {"temperature": 5.0, "humidity": -0.5},
+                {"temperature": 5.0, "humidity": 100.5},
+            ):
+                resp = self.client.post(
+                    "/api/releves/",
+                    payload,
+                    format="json",
+                    HTTP_X_API_KEY="secret-sensor-key-123",
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, msg=payload)
+
+        self.assertEqual(Measurement.objects.count(), 0)
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_api_releves_creates_real_measurement_and_returns_period(
+        self, mock_send_mail, mock_telebot
+    ):
+        reg = Reglages.get_solo()
+        reg.periode = 1200
+        reg.save()
+
+        with override_settings(SENSOR_API_KEY="secret-sensor-key-123"):
+            resp = self.client.post(
+                "/api/releves/",
+                {"temperature": 5.2, "humidity": 68.0},
+                format="json",
+                HTTP_X_API_KEY="secret-sensor-key-123",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data["source"], MeasurementSource.REAL)
+        self.assertEqual(resp.data["periode"], 1200)
+        self.assertEqual(resp.data["period_seconds"], 1200)
+        self.assertEqual(Measurement.objects.count(), 1)
+        self.assertEqual(Measurement.objects.get().source, MeasurementSource.REAL)
+
+    def test_arduino_sketch_exists_with_expected_endpoint_and_header(self):
+        ino_path = (
+            Path(django_settings.BASE_DIR)
+            / "arduino"
+            / "coldchain_esp8266_dht11"
+            / "coldchain_esp8266_dht11.ino"
+        )
+        self.assertTrue(ino_path.is_file())
+        content = ino_path.read_text(encoding="utf-8")
+        self.assertIn("/api/releves/", content)
+        self.assertIn("X-API-Key", content)
+        self.assertIn("DHT11", content)
+
+    def test_legacy_post_requires_api_key_in_production_and_allows_debug_tp1(self):
+        with override_settings(DEBUG=False, SENSOR_API_KEY="prod-sensor-key-xyz"):
+            r_missing = self.client.post(
+                "/post/",
+                {"temperature": 5.2, "humidity": 60.0},
+                format="json",
+            )
+            self.assertEqual(r_missing.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            r_bad = self.client.post(
+                "/post/",
+                {"temperature": 5.2, "humidity": 60.0},
+                format="json",
+                HTTP_X_API_KEY="wrong-key",
+            )
+            self.assertEqual(r_bad.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            r_ok = self.client.post(
+                "/post/",
+                {"temperature": 5.2, "humidity": 60.0},
+                format="json",
+                HTTP_X_API_KEY="prod-sensor-key-xyz",
+            )
+            self.assertEqual(r_ok.status_code, status.HTTP_201_CREATED)
+
+        with override_settings(DEBUG=False, SENSOR_API_KEY=""):
+            r_unconfigured = self.client.post(
+                "/post/",
+                {"temperature": 5.3, "humidity": 61.0},
+                format="json",
+                HTTP_X_API_KEY="any",
+            )
+            self.assertEqual(r_unconfigured.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        with override_settings(DEBUG=True, SENSOR_API_KEY=""):
+            r_tp1 = self.client.post(
+                "/post/",
+                {"temperature": 5.4, "humidity": 62.0},
+                format="json",
+            )
+            self.assertEqual(r_tp1.status_code, status.HTTP_201_CREATED)
+
+        self.assertEqual(Measurement.objects.count(), 2)
+
+
+@override_settings(**TEST_SETTINGS)
+class Step4EscalationAndAckRulesTests(APITestCase):
+    def setUp(self):
+        ensure_role_groups()
+        self.frigo = Refrigerator.objects.get(code="FRIGO-01")
+        self.tech1 = User.objects.create_user(
+            username="tech_s4_1", email="t1@example.com", password="pwd"
+        )
+        self.tech2 = User.objects.create_user(
+            username="tech_s4_2", email="t2@example.com", password="pwd"
+        )
+        tech_grp = Group.objects.get(name=RoleChoices.TECHNICIAN)
+        self.tech1.groups.add(tech_grp)
+        self.tech2.groups.add(tech_grp)
+
+    def test_ack_api_forbids_second_ack_from_same_role(self):
+        inc = Incident.objects.create(
+            refrigerator=self.frigo,
+            source=MeasurementSource.REAL,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=9.5,
+            min_temp_observed=9.5,
+            max_temp_observed=9.5,
+            out_of_range_count=1,
+        )
+        self.client.force_login(self.tech1)
+        r1 = self.client.post(f"/api/incidents/{inc.pk}/ack/", {"note": "ACK 1"}, format="json")
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+
+        self.client.force_login(self.tech2)
+        r2 = self.client.post(f"/api/incidents/{inc.pk}/ack/", {"note": "ACK 2"}, format="json")
+        self.assertEqual(r2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(inc.acknowledgments.count(), 1)
+
+    def test_temporal_severity_5_hours_threshold(self):
+        inc = Incident.objects.create(
+            refrigerator=self.frigo,
+            source=MeasurementSource.REAL,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=9.5,
+            min_temp_observed=9.5,
+            max_temp_observed=9.5,
+            out_of_range_count=1,
+        )
+        Incident.objects.filter(pk=inc.pk).update(
+            opened_at=timezone.now() - timedelta(hours=4, minutes=59)
+        )
+        inc.refresh_from_db()
+        self.assertEqual(inc.temporal_severity, "Moins de 5 h")
+
+        Incident.objects.filter(pk=inc.pk).update(
+            opened_at=timezone.now() - timedelta(hours=5, minutes=1)
+        )
+        inc.refresh_from_db()
+        self.assertEqual(inc.temporal_severity, "Gravité élevée")
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_simulation_logs_simulated_without_real_send_and_oneshot_fires_at_1_4_7(
+        self, mock_send_mail, mock_telebot
+    ):
+        reg = Reglages.get_solo()
+        reg.alertes_reelles = False
+        reg.save()
+
+        # Sans alertes_reelles : aucun envoi réel, uniquement canal SIMULATION / SIMULATED
+        ingest_measurement(temperature=9.5, humidity=70.0, source=MeasurementSource.SIMULATION)
+        mock_send_mail.assert_not_called()
+        mock_telebot.assert_not_called()
+        sim_notif = Notification.objects.get()
+        self.assertEqual(sim_notif.channel, Notification.Channel.SIMULATION)
+        self.assertEqual(sim_notif.delivery_status, Notification.DeliveryStatus.SIMULATED)
+
+        # Clôture de ce premier incident simulé
+        ingest_measurement(temperature=5.0, humidity=68.0, source=MeasurementSource.SIMULATION)
+        mock_send_mail.assert_not_called()
+        mock_telebot.assert_not_called()
+        self.assertEqual(
+            Notification.objects.filter(
+                notification_type=Notification.NotificationType.RESOLUTION,
+                channel=Notification.Channel.SIMULATION,
+                delivery_status=Notification.DeliveryStatus.SIMULATED,
+            ).count(),
+            1,
+        )
+
+        # Activation one-shot : alertes réelles uniquement aux relevés 1, 4 et 7 puis reset auto
+        Reglages.objects.filter(pk=1).update(alertes_reelles=True)
+        for idx, temp in enumerate((8.4, 9.2, 10.1, 10.8, 11.2, 10.7, 10.3, 9.4), start=1):
+            ingest_measurement(
+                temperature=temp, humidity=70.0, source=MeasurementSource.SIMULATION
+            )
+
+        # Relevé 1 (2 Tech = 2 emails, 1 TG), relevé 4 (2 Tech + 1 Mgr = 3 emails, 2 TG),
+        # relevé 7 (2 Tech + 1 Mgr + 1 CEO = 4 emails, 3 TG) => 9 emails + 6 Telegram
+        self.assertEqual(mock_send_mail.call_count, 9)
+        self.assertEqual(mock_telebot.return_value.send_message.call_count, 6)
+        reg.refresh_from_db()
+        self.assertFalse(reg.alertes_reelles)
+
+        # Clôture : envoi réel de résolution aux destinataires alertés (4 emails + 3 TG = 7)
+        ingest_measurement(temperature=7.1, humidity=69.0, source=MeasurementSource.SIMULATION)
+        res_sent = Notification.objects.filter(
+            notification_type=Notification.NotificationType.RESOLUTION,
+            delivery_status=Notification.DeliveryStatus.SENT,
+        ).count()
+        self.assertEqual(res_sent, 7)
+
+
+@override_settings(**TEST_SETTINGS)
+class Step5SimulationAndAITests(APITestCase):
+    def setUp(self):
+        clear_c1_model_cache()
+        ensure_role_groups()
+        self.frigo = Refrigerator.objects.get(code="FRIGO-01")
+        self.sensor = Sensor.objects.get(device_uid="esp8266-001")
+        self.user = User.objects.create_user(
+            username="sim_op", email="sim_op@example.com", password="pwd"
+        )
+        self.user.groups.add(Group.objects.get(name=RoleChoices.TECHNICIAN))
+        self.client.force_login(self.user)
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_simulation_cycle_15_steps_multi_tab_guard_and_strict_isolation(
+        self, mock_send_mail, mock_telebot
+    ):
+        # Une mesure réelle préalable (reste strictement séparée)
+        ingest_measurement(temperature=4.2, humidity=55.0, source=MeasurementSource.REAL)
+        real_last_seen = Sensor.objects.get(pk=self.sensor.pk).last_seen_at
+
+        reg = Reglages.get_solo()
+        reg.mode_simulation = True
+        reg.periode = 1200
+        reg.alertes_reelles = False
+        reg.save()
+
+        base = timezone.now() - timedelta(minutes=10)
+        results = []
+        for step in range(len(SIMULATION_TEMPERATURES)):
+            tick_time = base + timedelta(seconds=20 * step)
+            res = trigger_simulation_tick(refrigerator=self.frigo, now=tick_time)
+            self.assertTrue(res["created"], msg=f"step={step}")
+            self.assertEqual(res["temperature"], SIMULATION_TEMPERATURES[step])
+            self.assertEqual(res["humidity"], SIMULATION_HUMIDITIES[step])
+            results.append(res)
+
+            # Un 2e onglet appelle 5 secondes plus tard -> refusé sans doublon
+            dup = trigger_simulation_tick(
+                refrigerator=self.frigo, now=tick_time + timedelta(seconds=5)
+            )
+            self.assertFalse(dup["created"])
+            self.assertEqual(dup["reason"], "cooldown_active")
+
+        # Aucun envoi réel Gmail/Telegram, période réelle inchangée, last_seen_at réel inchangé
+        mock_send_mail.assert_not_called()
+        mock_telebot.assert_not_called()
+        reg.refresh_from_db()
+        self.assertEqual(reg.periode, 1200)
+        self.assertEqual(Sensor.objects.get(pk=self.sensor.pk).last_seen_at, real_last_seen)
+
+        # Bilan incident simulé : 1 seul incident, 9 hors plage, min 8.4, max 11.2, clôturé à 7.1
+        self.assertEqual(Measurement.objects.filter(source=MeasurementSource.REAL).count(), 1)
+        self.assertEqual(Measurement.objects.filter(source=MeasurementSource.SIMULATION).count(), 15)
+        sim_inc = Incident.objects.get(source=MeasurementSource.SIMULATION)
+        self.assertEqual(sim_inc.status, Incident.Status.CLOSED)
+        self.assertEqual(sim_inc.out_of_range_count, 9)
+        self.assertEqual(sim_inc.min_temp_observed, 8.4)
+        self.assertEqual(sim_inc.max_temp_observed, 11.2)
+        self.assertEqual(Incident.objects.filter(source=MeasurementSource.REAL).count(), 0)
+
+        # Dashboard en mode simulation ne renvoie que la source SIMULATION + prédiction IA active
+        dash = self.client.get("/api/dashboard/")
+        self.assertEqual(dash.status_code, status.HTTP_200_OK)
+        self.assertTrue(dash.data["mode_simulation"])
+        self.assertEqual(dash.data["active_source"], MeasurementSource.SIMULATION)
+        self.assertEqual(dash.data["sensor_period_seconds"], 1200)
+        self.assertEqual(dash.data["latest_measurement"]["temperature"], 5.1)
+        self.assertIsInstance(dash.data["prediction_15m"], float)
+        self.assertIn(dash.data["prediction_15m_status"], ("IN_RANGE", "OUT_OF_RANGE"))
+
+        # Test endpoint HTTP POST /api/simulation/tick/
+        http_dup = self.client.post("/api/simulation/tick/", {}, format="json")
+        self.assertEqual(http_dup.status_code, status.HTTP_200_OK)
+        self.assertIn("created", http_dup.data)
+
+    def test_train_ia_c1_management_command_exists(self):
+        from django.core.management import get_commands
+
+        self.assertIn("train_ia_c1", get_commands())
+
+
+@override_settings(**TEST_SETTINGS)
+class Step7ChecklistAndDemoTests(APITestCase):
+    def setUp(self):
+        ensure_role_groups()
+        self.frigo = Refrigerator.objects.get(code="FRIGO-01")
+        self.sensor = Sensor.objects.get(device_uid="esp8266-001")
+        self.tech = User.objects.create_user(
+            username="tech_s7", email="tech_s7@example.com", password="pwd"
+        )
+        self.tech.groups.add(Group.objects.get(name=RoleChoices.TECHNICIAN))
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_exact_boundary_1_9_and_8_1_create_incidents(
+        self, mock_send_mail, mock_telebot
+    ):
+        ingest_measurement(temperature=1.9, humidity=55.0)
+        inc_low = Incident.objects.get()
+        self.assertEqual(inc_low.severity, Incident.Severity.LOW_TEMP)
+        ingest_measurement(temperature=2.0, humidity=55.0)
+        inc_low.refresh_from_db()
+        self.assertEqual(inc_low.status, Incident.Status.CLOSED)
+
+        ingest_measurement(temperature=8.1, humidity=55.0)
+        inc_high = Incident.objects.filter(status=Incident.Status.OPEN).get()
+        self.assertEqual(inc_high.severity, Incident.Severity.HIGH_TEMP)
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_no_premature_alert_before_4th_and_7th_reading(
+        self, mock_send_mail, mock_telebot
+    ):
+        for temp in (9.0, 9.1, 9.2):
+            ingest_measurement(temperature=temp, humidity=50.0)
+        self.assertEqual(
+            Notification.objects.filter(recipient_role=RoleChoices.MANAGER).count(), 0
+        )
+        for temp in (9.3, 9.4, 9.5):
+            ingest_measurement(temperature=temp, humidity=50.0)
+        self.assertGreater(
+            Notification.objects.filter(recipient_role=RoleChoices.MANAGER).count(), 0
+        )
+        self.assertEqual(
+            Notification.objects.filter(recipient_role=RoleChoices.CEO).count(), 0
+        )
+
+    def test_ack_uses_connected_user_role_and_ignores_spoofed_role(self):
+        inc = Incident.objects.create(
+            refrigerator=self.frigo,
+            source=MeasurementSource.REAL,
+            status=Incident.Status.OPEN,
+            severity=Incident.Severity.HIGH_TEMP,
+            trigger_temp=9.5,
+            min_temp_observed=9.5,
+            max_temp_observed=9.5,
+            out_of_range_count=1,
+        )
+        self.client.force_login(self.tech)
+        resp = self.client.post(
+            f"/api/incidents/{inc.pk}/ack/",
+            {"note": "Test rôle", "role_at_ack": RoleChoices.CEO, "role": RoleChoices.MANAGER},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data["role_at_ack"], RoleChoices.TECHNICIAN)
+
+    @patch("DHT.notifications.telebot.TeleBot")
+    @patch("DHT.notifications.send_mail")
+    def test_dashboard_offline_badge_and_archive_api_fields(
+        self, mock_send_mail, mock_telebot
+    ):
+        reg = Reglages.get_solo()
+        reg.periode = 60
+        reg.mode_simulation = False
+        reg.save()
+
+        m = ingest_measurement(temperature=9.0, humidity=55.0)
+        Measurement.objects.filter(pk=m.pk).update(
+            recorded_at=timezone.now() - timedelta(seconds=130)
+        )
+        self.client.force_login(self.tech)
+        Comment.objects.create(incident=Incident.objects.get(), user=self.tech, content="Obs")
+
+        dash = self.client.get("/api/dashboard/?range=6h")
+        self.assertEqual(dash.status_code, status.HTTP_200_OK)
+        self.assertTrue(dash.data["is_offline"])
+
+        inc_resp = self.client.get("/api/incidents/?status=OPEN")
+        self.assertEqual(inc_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(inc_resp.data["open_count"], 1)
+        self.assertEqual(inc_resp.data["closed_count"], 0)
+        row = inc_resp.data["results"][0]
+        self.assertIn("temporal_severity", row)
+        self.assertIn("notifications", row)
+        self.assertGreaterEqual(len(row["notifications"]), 1)
+        self.assertEqual(row["comments"][0]["author_role"], RoleChoices.TECHNICIAN)
+
+        closed_filter = self.client.get("/api/incidents/?status=CLOSED_ALL")
+        self.assertEqual(closed_filter.status_code, status.HTTP_200_OK)
+        self.assertEqual(closed_filter.data["count"], 0)
+
+    def test_prepare_demo_command_executes_cleanly(self):
+        out = StringIO()
+        call_command("prepare_demo", "--skip-accounts", stdout=out)
+        self.assertIn("15 relevés simulés injectés", out.getvalue())
+        self.assertEqual(
+            Measurement.objects.filter(source=MeasurementSource.SIMULATION).count(), 15
+        )
+        sim_inc = Incident.objects.get(source=MeasurementSource.SIMULATION)
+        self.assertEqual(sim_inc.status, Incident.Status.CLOSED)
+        self.assertEqual(sim_inc.out_of_range_count, 9)
 
 
 

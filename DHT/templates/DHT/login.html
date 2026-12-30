@@ -1,0 +1,127 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cold Chain Monitoring — Connexion</title>
+    <link rel="icon" type="image/svg+xml" href="{% static 'DHT/img/favicon.svg' %}">
+    <link rel="alternate icon" type="image/x-icon" href="{% static 'DHT/img/favicon.ico' %}">
+    <link rel="stylesheet" href="{% static 'DHT/css/login.css' %}">
+    <script>
+        (() => {
+            try {
+                if (localStorage.getItem("coldchain-theme") === "dark") {
+                    document.documentElement.setAttribute("data-theme", "dark");
+                }
+            } catch (e) {}
+        })();
+    </script>
+</head>
+<body>
+    <main class="login-shell">
+        <section class="login-panel" aria-labelledby="login-title">
+            <header class="login-header">
+                <div class="login-brand">
+                    <div class="login-logo" aria-hidden="true">CC</div>
+                    <div>
+                        <h1 id="login-title">Cold Chain Monitoring</h1>
+                        <p>Surveillance thermique médicale (2–8 °C)</p>
+                    </div>
+                </div>
+                <button type="button" id="login-theme-toggle" class="theme-btn">Thème sombre</button>
+            </header>
+
+            <div class="login-badge-row">
+                <span class="login-pill">Accès sécurisé</span>
+                <span class="login-pill">Technicien • Manager • CEO</span>
+            </div>
+
+            {% if error_message %}
+            <div class="login-alert" role="alert">{{ error_message }}</div>
+            {% endif %}
+
+            <form method="post" action="/login/" class="login-form">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ next }}">
+
+                <label class="login-field" for="login-username-input">
+                    <span>Identifiant</span>
+                    <input
+                        id="login-username-input"
+                        type="text"
+                        name="username"
+                        value="{{ entered_username }}"
+                        placeholder="Nom d'utilisateur"
+                        autocomplete="username"
+                        required
+                        autofocus
+                    >
+                </label>
+
+                <label class="login-field" for="login-password-input">
+                    <span>Mot de passe</span>
+                    <div class="password-input-wrap">
+                        <input
+                            id="login-password-input"
+                            type="password"
+                            name="password"
+                            placeholder="Votre mot de passe"
+                            autocomplete="current-password"
+                            required
+                        >
+                        <button
+                            type="button"
+                            id="toggle-password-btn"
+                            class="password-toggle-btn"
+                            aria-label="Afficher ou masquer le mot de passe"
+                            aria-pressed="false"
+                        >
+                            Afficher
+                        </button>
+                    </div>
+                </label>
+
+                <button type="submit" class="submit-btn">Se connecter</button>
+            </form>
+
+            <footer class="login-footer">
+                Authentification requise pour consulter le suivi et l'archivage des incidents.
+            </footer>
+        </section>
+    </main>
+
+    <script>
+        (() => {
+            const themeBtn = document.getElementById("login-theme-toggle");
+            const applyThemeLabel = () => {
+                const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+                themeBtn.textContent = isDark ? "Thème clair" : "Thème sombre";
+            };
+            applyThemeLabel();
+            themeBtn.addEventListener("click", () => {
+                const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+                const next = isDark ? "light" : "dark";
+                if (next === "dark") {
+                    document.documentElement.setAttribute("data-theme", "dark");
+                } else {
+                    document.documentElement.removeAttribute("data-theme");
+                }
+                try {
+                    localStorage.setItem("coldchain-theme", next);
+                } catch (e) {}
+                applyThemeLabel();
+            });
+
+            const passwordInput = document.getElementById("login-password-input");
+            const togglePasswordBtn = document.getElementById("toggle-password-btn");
+            togglePasswordBtn.addEventListener("click", () => {
+                const isHidden = passwordInput.type === "password";
+                passwordInput.type = isHidden ? "text" : "password";
+                togglePasswordBtn.textContent = isHidden ? "Masquer" : "Afficher";
+                togglePasswordBtn.setAttribute("aria-pressed", String(isHidden));
+            });
+        })();
+    </script>
+</body>
+</html>

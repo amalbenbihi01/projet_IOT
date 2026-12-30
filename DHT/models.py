@@ -2,6 +2,13 @@ from django.conf import settings
 from django.db import models
 
 
+class MeasurementSource(models.TextChoices):
+    """Origine du relevé ou de l'incident (capteur réel ou simulation)."""
+
+    REAL = "REAL", "Réel"
+    SIMULATION = "SIMULATION", "Simulation"
+
+
 class RoleChoices(models.TextChoices):
     """Rôles hiérarchiques Cold Chain correspondant aux groupes Django."""
 
@@ -68,6 +75,12 @@ class Measurement(models.Model):
     )
     temperature = models.FloatField()
     humidity = models.FloatField()
+    source = models.CharField(
+        max_length=20,
+        choices=MeasurementSource.choices,
+        default=MeasurementSource.REAL,
+        db_index=True,
+    )
     recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
@@ -75,6 +88,10 @@ class Measurement(models.Model):
             models.Index(
                 fields=["refrigerator", "-recorded_at"],
                 name="idx_meas_fridge_recorded",
+            ),
+            models.Index(
+                fields=["refrigerator", "source", "-recorded_at"],
+                name="idx_meas_fridge_src_rec",
             ),
         ]
 
@@ -107,6 +124,12 @@ class Incident(models.Model):
         Refrigerator,
         on_delete=models.PROTECT,
         related_name="incidents",
+    )
+    source = models.CharField(
+        max_length=20,
+        choices=MeasurementSource.choices,
+        default=MeasurementSource.REAL,
+        db_index=True,
     )
     status = models.CharField(
         max_length=20,
@@ -151,15 +174,19 @@ class Incident(models.Model):
                 name="idx_inc_fridge_status",
             ),
             models.Index(
+                fields=["refrigerator", "source", "status"],
+                name="idx_inc_fridge_src_status",
+            ),
+            models.Index(
                 fields=["-opened_at"],
                 name="idx_inc_opened_at",
             ),
         ]
         constraints = [
             models.UniqueConstraint(
-                fields=["refrigerator"],
+                fields=["refrigerator", "source"],
                 condition=models.Q(status="OPEN"),
-                name="unique_open_incident_per_refrigerator",
+                name="unique_open_incident_per_refrigerator_source",
             ),
             models.CheckConstraint(
                 condition=(
@@ -189,8 +216,103 @@ class Incident(models.Model):
             ),
         ]
 
+    def get_effective_duration_seconds(self, now=None):
+        """Retourne la durée effective en secondes (figée si clôturé, dynamique si ouvert)."""
+        if self.status != self.Status.OPEN and self.duration_seconds is not None:
+            return int(self.duration_seconds)
+        from django.utils import timezone as dj_timezone
+
+        ref = now or dj_timezone.now()
+        return max(0, int((ref - self.opened_at).total_seconds()))
+
+    @property
+    def temporal_severity(self):
+        """Gravité temporelle : 'Gravité élevée' à partir de 5 h, sinon 'Moins de 5 h'."""
+        if self.get_effective_duration_seconds() >= 5 * 3600:
+            return "Gravité élevée"
+        return "Moins de 5 h"
+
     def __str__(self):
         return f"Incident #{self.pk} ({self.refrigerator.code} - {self.status})"
+
+
+class OperatorProfile(models.Model):
+    """Profil complémentaire opérateur (chat ID Telegram et métadonnées de rôle)."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="operator_profile",
+    )
+    telegram_chat_id = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def role(self):
+        group_names = set(self.user.groups.values_list("name", flat=True))
+        for role_value in (RoleChoices.CEO, RoleChoices.MANAGER, RoleChoices.TECHNICIAN):
+            if role_value in group_names:
+                return role_value
+        return RoleChoices.TECHNICIAN
+
+    def __str__(self):
+        return f"{self.user.username} ({self.role})"
+
+
+class Reglages(models.Model):
+    """Paramètres généraux singleton de surveillance, capteur et simulation."""
+
+    t_min = models.FloatField(default=2.0)
+    t_max = models.FloatField(default=8.0)
+    periode = models.PositiveIntegerField(
+        default=1200,
+        help_text="Période nominale de mesure en secondes (1200 s = 20 minutes).",
+    )
+    mode_simulation = models.BooleanField(default=False)
+    alertes_reelles = models.BooleanField(
+        default=False,
+        verbose_name="Envoyer les alertes de démonstration une fois",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Réglages"
+        verbose_name_plural = "Réglages"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(t_min__lt=models.F("t_max")),
+                name="check_reglages_tmin_lt_tmax",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(periode__gte=1),
+                name="check_reglages_periode_positive",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls):
+        obj, _ = cls.objects.get_or_create(
+            pk=1,
+            defaults={
+                "t_min": 2.0,
+                "t_max": 8.0,
+                "periode": 1200,
+                "mode_simulation": False,
+                "alertes_reelles": False,
+            },
+        )
+        return obj
+
+    def __str__(self):
+        return (
+            f"Réglages ({self.t_min}..{self.t_max} °C, période={self.periode}s, "
+            f"sim={'ON' if self.mode_simulation else 'OFF'})"
+        )
 
 
 class Acknowledgment(models.Model):
@@ -213,6 +335,14 @@ class Acknowledgment(models.Model):
     )
     note = models.CharField(max_length=255, blank=True, default="")
     acknowledged_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident", "role_at_ack"],
+                name="unique_acknowledgment_per_incident_role",
+            ),
+        ]
 
     def __str__(self):
         return f"ACK Incident #{self.incident_id} par {self.user}"
@@ -248,17 +378,26 @@ class Notification(models.Model):
     class Channel(models.TextChoices):
         EMAIL = "EMAIL", "Email"
         TELEGRAM = "TELEGRAM", "Telegram"
+        SIMULATION = "SIMULATION", "Simulation"
         MOBILE_PUSH = "MOBILE_PUSH", "Notification mobile"
         VOICE_CALL = "VOICE_CALL", "Appel téléphonique"
 
     class DeliveryStatus(models.TextChoices):
         PENDING = "PENDING", "En attente"
         SENT = "SENT", "Envoyée"
+        SIMULATED = "SIMULATED", "Simulé"
         FAILED = "FAILED", "Échouée"
 
     incident = models.ForeignKey(
         Incident,
         on_delete=models.PROTECT,
+        related_name="notifications",
+    )
+    measurement = models.ForeignKey(
+        Measurement,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="notifications",
     )
     recipient_user = models.ForeignKey(
@@ -299,6 +438,10 @@ class Notification(models.Model):
                 fields=["incident", "escalation_level", "attempted_at"],
                 name="idx_notif_inc_lvl_att",
             ),
+            models.Index(
+                fields=["incident", "measurement"],
+                name="idx_notif_inc_meas",
+            ),
         ]
         constraints = [
             models.UniqueConstraint(
@@ -309,7 +452,7 @@ class Notification(models.Model):
                     "channel",
                     "recipient_address",
                 ],
-                condition=models.Q(delivery_status="PENDING"),
+                condition=models.Q(delivery_status="PENDING", measurement__isnull=True),
                 name="unique_pending_notification_per_event",
             ),
             models.UniqueConstraint(
@@ -320,8 +463,20 @@ class Notification(models.Model):
                     "channel",
                     "recipient_address",
                 ],
-                condition=models.Q(delivery_status="SENT"),
+                condition=models.Q(delivery_status="SENT", measurement__isnull=True),
                 name="unique_sent_notification_per_event",
+            ),
+            models.UniqueConstraint(
+                fields=[
+                    "incident",
+                    "measurement",
+                    "notification_type",
+                    "recipient_role",
+                    "channel",
+                    "recipient_address",
+                ],
+                condition=models.Q(measurement__isnull=False),
+                name="unique_notification_per_measurement_role_channel",
             ),
             models.CheckConstraint(
                 condition=(
@@ -330,7 +485,7 @@ class Notification(models.Model):
                         completed_at__isnull=True,
                     )
                     | models.Q(
-                        delivery_status__in=["SENT", "FAILED"],
+                        delivery_status__in=["SENT", "FAILED", "SIMULATED"],
                         completed_at__isnull=False,
                     )
                 ),

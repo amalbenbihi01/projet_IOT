@@ -1,8 +1,37 @@
+# Variables d'environnement
 .env
 .env.*
 !.env.example
+
+# Fichiers temporaires
+.tmp_*/
+*.tmp
+
+# Sauvegardes SQLite
+*.sqlite3.backup-*
+*.backup-*
+
+# Bases SQLite locales
+db.sqlite3
+db.sqlite3-*
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python
 __pycache__/
 *.py[cod]
+
+# Environnements locaux
 .venv/
-db.sqlite3
+venv/
+
+# Fichiers temporaires de validation
+settings_isolated.py
+db_isolated.sqlite3
+
+# Fichiers statiques collectés
 staticfiles/
+
+# Journaux
+*.log

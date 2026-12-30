@@ -1,5 +1,6 @@
 """Service d'inférence en mémoire pour la prédiction IA C1 à +15 minutes."""
 
+from datetime import timedelta
 import logging
 import math
 from pathlib import Path
@@ -12,7 +13,7 @@ from .ml_features_c1 import (
     FREQUENCIES_MINUTES,
     compute_c1_features_from_pair,
 )
-from .models import Measurement
+from .models import Measurement, MeasurementSource
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +93,16 @@ def _is_valid_number(value):
     return math.isfinite(numeric)
 
 
-def predict_temperature_15m(refrigerator, model_path=None):
-    """Prédit la température à +15 min depuis les 2 dernières mesures réelles, ou None."""
+def predict_temperature_15m(
+    refrigerator, model_path=None, source=MeasurementSource.REAL
+):
+    """Prédit la température à +15 min depuis les 2 dernières mesures réelles ou simulées."""
     try:
         if refrigerator is None or not refrigerator.is_active:
             return None
 
         last_two = list(
-            Measurement.objects.filter(refrigerator=refrigerator)
+            Measurement.objects.filter(refrigerator=refrigerator, source=source)
             .only("id", "temperature", "humidity", "recorded_at")
             .order_by("-recorded_at", "-id")[:2]
         )
@@ -124,7 +127,16 @@ def predict_temperature_15m(refrigerator, model_path=None):
 
         dt_minutes = delta_seconds / 60.0
         allowed_frequencies = {float(freq) for freq in FREQUENCIES_MINUTES}
-        if dt_minutes not in allowed_frequencies:
+
+        prev_ts = prev.recorded_at
+        curr_ts = curr.recorded_at
+        if source == MeasurementSource.SIMULATION and dt_minutes not in allowed_frequencies:
+            # En simulation : 20 s réelles représentent 20 minutes simulées (dt = 20 min)
+            if 15.0 <= delta_seconds <= 35.0:
+                curr_ts = prev_ts + timedelta(minutes=20)
+            else:
+                return None
+        elif dt_minutes not in allowed_frequencies:
             return None
 
         artifact = load_c1_artifact(model_path=model_path)
@@ -132,10 +144,10 @@ def predict_temperature_15m(refrigerator, model_path=None):
             return None
 
         feature_vector = compute_c1_features_from_pair(
-            prev.recorded_at,
+            prev_ts,
             float(prev.temperature),
             float(prev.humidity),
-            curr.recorded_at,
+            curr_ts,
             float(curr.temperature),
             float(curr.humidity),
         )

@@ -4,22 +4,54 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Cold Chain Monitoring — Tableau de bord</title>
+    <title>Cold Chain Monitoring — {% if active_page == 'archivage' %}Archivage{% else %}Tableau de bord{% endif %}</title>
+    <link rel="icon" type="image/svg+xml" href="{% static 'DHT/img/favicon.svg' %}">
+    <link rel="alternate icon" type="image/x-icon" href="{% static 'DHT/img/favicon.ico' %}">
     <link rel="stylesheet" href="{% static 'DHT/css/dashboard.css' %}">
+    <script>
+        (() => {
+            try {
+                if (localStorage.getItem("coldchain-theme") === "dark") {
+                    document.documentElement.setAttribute("data-theme", "dark");
+                }
+            } catch (e) {}
+        })();
+    </script>
     <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" defer></script>
     <script src="{% static 'DHT/js/dashboard.js' %}" defer></script>
 </head>
 <body>
     <header class="topbar">
-        <div class="topbar-brand">
-            <div class="brand-mark" aria-hidden="true">CC</div>
-            <div>
-                <h1>Cold Chain Monitoring</h1>
-                <p class="subtitle">Surveillance thermique médicale (2–8 °C)</p>
+        <div class="topbar-inner">
+            <div class="topbar-left">
+                <a href="/" class="topbar-brand">
+                    <div class="brand-mark" aria-hidden="true">CC</div>
+                    <div>
+                        <span class="brand-title">Cold Chain Monitoring</span>
+                        <span class="brand-sub">Chaîne du froid 2–8 °C</span>
+                    </div>
+                </a>
+
+                <nav class="nav-links" aria-label="Navigation principale">
+                    <a href="/" class="nav-link {% if active_page != 'archivage' %}active{% endif %}">Suivi</a>
+                    <a href="/archivage/" class="nav-link {% if active_page == 'archivage' %}active{% endif %}">Archivage</a>
+                </nav>
+            </div>
+
+            <div class="topbar-actions">
+                <button type="button" id="theme-toggle-btn" class="btn btn-outline btn-sm">Thème sombre</button>
+
+                <div class="auth-bar">
+                    <span id="auth-user-initial" class="user-initial" aria-hidden="true">{{ user_initial|default:"?" }}</span>
+                    <span id="auth-status-text" class="auth-pill">{{ request.user.username }} ({{ user_role }})</span>
+                    <button type="button" id="logout-btn" class="btn btn-outline btn-sm">Déconnexion</button>
+                </div>
             </div>
         </div>
+    </header>
 
-        <div class="topbar-controls">
+    <section class="filters-subbar {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="Filtres de surveillance">
+        <div class="filters-subbar-inner">
             <label class="control-group">
                 <span>Réfrigérateur</span>
                 <select id="refrigerator-select" aria-label="Sélectionner un réfrigérateur"></select>
@@ -28,29 +60,64 @@
             <label class="control-group">
                 <span>Période</span>
                 <select id="range-select" aria-label="Sélectionner une période">
-                    <option value="all" selected>Tout l'historique</option>
-                    <option value="1h">Dernière heure</option>
-                    <option value="24h">Dernières 24 h</option>
-                    <option value="7d">7 derniers jours</option>
-                    <option value="30d">30 derniers jours</option>
+                    <option value="1h">1 h</option>
+                    <option value="6h">6 h</option>
+                    <option value="24h">24 h</option>
+                    <option value="7d">7 jours</option>
+                    <option value="all" selected>Tout</option>
                 </select>
             </label>
-
-            <button type="button" id="refresh-btn" class="btn btn-secondary">Actualiser</button>
-
-            <div class="auth-bar">
-                <span id="auth-status-text" class="auth-pill">Visiteur</span>
-                <button type="button" id="open-login-btn" class="btn btn-primary">Connexion</button>
-                <button type="button" id="logout-btn" class="btn btn-outline hidden">Déconnexion</button>
-            </div>
         </div>
-    </header>
+    </section>
 
-    <main class="container">
+    <main class="container" data-active-page="{{ active_page|default:'suivi' }}">
         <div id="global-feedback" class="feedback hidden" role="status" aria-live="polite"></div>
 
-        <!-- Indicateurs principaux -->
-        <section class="kpi-grid" aria-label="Indicateurs principaux">
+        <!-- En-tête Suivi -->
+        <section class="page-hero card {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="En-tête du tableau de bord">
+            <div class="hero-main">
+                <div>
+                    <h1 class="hero-title">Tableau de bord</h1>
+                    <p class="hero-subtitle">Surveillance thermique médicale</p>
+                </div>
+                <div class="hero-actions">
+                    <div class="hero-badges">
+                        <span id="hero-mode-badge" class="badge badge-info">Mode Réel</span>
+                        <span id="hero-sensor-status" class="badge badge-neutral">Capteur : vérification...</span>
+                        <span id="badge-simulation" class="badge badge-warn hidden">Simulation</span>
+                        <span id="badge-reading-received" class="badge badge-ok hidden">Relevé reçu</span>
+                        <span id="badge-sensor-offline" class="badge badge-alert hidden">Capteur hors ligne</span>
+                    </div>
+                    {% if active_page != 'archivage' %}
+                    <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">Actualiser</button>
+                    {% endif %}
+                </div>
+            </div>
+            <div id="simulation-banner" class="simulation-banner hidden" role="status">
+                <strong>Mode Simulation actif</strong> — Relevés simulés toutes les 20 s (1 tick = 20 min simulées). La fréquence réelle du capteur (1200 s) reste inchangée.
+            </div>
+        </section>
+
+        <!-- En-tête Archivage -->
+        <section class="page-hero card {% if active_page != 'archivage' %}page-section-hidden{% endif %}" aria-label="En-tête archivage">
+            <div class="hero-main">
+                <div>
+                    <h1 class="hero-title">Archivage des incidents</h1>
+                    <p class="hero-subtitle">Historique, acquittements et journal des notifications</p>
+                </div>
+                <div class="hero-actions">
+                    <div class="hero-badges">
+                        <span id="archive-mode-badge" class="badge badge-info">Mode Réel</span>
+                    </div>
+                    {% if active_page == 'archivage' %}
+                    <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">Actualiser</button>
+                    {% endif %}
+                </div>
+            </div>
+        </section>
+
+        <!-- 4 cartes principales KPI -->
+        <section class="kpi-grid {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="Indicateurs principaux">
             <article class="card kpi-card">
                 <div class="kpi-header">
                     <span class="kpi-label">Température actuelle</span>
@@ -58,6 +125,14 @@
                 </div>
                 <div id="kpi-temp-value" class="kpi-value">-- °C</div>
                 <div id="kpi-temp-range" class="kpi-meta">Plage autorisée : 2.0 °C – 8.0 °C</div>
+                <div id="kpi-temp-elapsed" class="kpi-meta">Ancienneté : --</div>
+                <div id="kpi-temp-stale-note" class="kpi-stale-note hidden">
+                    Mesure historique — capteur physique non connecté en temps réel.
+                </div>
+                <div class="mini-chart-controls">
+                    <button type="button" id="toggle-mini-chart-btn" class="btn btn-outline btn-sm">Masquer mini-courbe</button>
+                </div>
+                <div id="temp-mini-chart" class="mini-chart-canvas" aria-label="Mini-courbe de température"></div>
             </article>
 
             <article class="card kpi-card">
@@ -67,6 +142,7 @@
                 </div>
                 <div id="kpi-humidity-value" class="kpi-value">-- %</div>
                 <div id="kpi-fridge-name" class="kpi-meta">Réfrigérateur : --</div>
+                <div id="kpi-humidity-meta" class="kpi-meta">Dernière mesure : --</div>
             </article>
 
             <article class="card kpi-card">
@@ -76,46 +152,50 @@
                 </div>
                 <div id="kpi-status-label" class="kpi-value kpi-value-sm">En attente de mesure</div>
                 <div id="kpi-last-date" class="kpi-meta">Dernière mesure : --</div>
+                <div id="kpi-sensor-notice" class="kpi-meta">Capteur physique : vérification...</div>
             </article>
 
             <article class="card kpi-card">
                 <div class="kpi-header">
-                    <span class="kpi-label">Prédiction IA (+15 min)</span>
-                    <span id="kpi-prediction-badge" class="badge badge-neutral">Indisponible</span>
+                    <span class="kpi-label">Prévision IA (+15 min)</span>
+                    <div class="kpi-badge-group">
+                        <span class="badge badge-info">IA expérimentale</span>
+                        <span id="kpi-prediction-badge" class="badge badge-neutral">Indisponible</span>
+                    </div>
                 </div>
-                <div id="kpi-prediction-value" class="kpi-value kpi-value-sm">Non disponible</div>
-                <div id="kpi-prediction-meta" class="kpi-meta">Modèle Random Forest non activé</div>
+                <div id="kpi-prediction-value" class="kpi-value kpi-value-sm">Prévision indisponible</div>
+                <div id="kpi-prediction-meta" class="kpi-meta">Données ou modèle insuffisants pour prédire</div>
             </article>
         </section>
 
-        <!-- Incident actif et actions opérateurs -->
-        <section class="card incident-section" aria-label="Incident actif">
+        <!-- Section incidents -->
+        <section id="incident-card" class="card incident-section incident-card-ok {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="Incident actif">
             <div class="section-header">
-                <h2>Incident actif</h2>
+                <h2>Surveillance des incidents</h2>
                 <span id="incident-status-badge" class="badge badge-ok">Aucun incident ouvert</span>
             </div>
 
-            <div id="no-open-incident" class="empty-banner">
-                Aucun incident ouvert pour ce réfrigérateur. La surveillance est nominale.
+            <div id="no-open-incident" class="empty-banner empty-banner-ok">
+                Aucun incident ouvert pour ce réfrigérateur. La température est dans la plage conforme (2–8 °C).
             </div>
 
             <div id="open-incident-panel" class="hidden">
                 <div class="incident-metrics">
                     <div class="metric-item">
-                        <span class="metric-label">Identifiant</span>
+                        <span class="metric-label">Numéro</span>
                         <strong id="inc-id">#--</strong>
                     </div>
                     <div class="metric-item">
-                        <span class="metric-label">Type d'anomalie</span>
-                        <strong id="inc-severity">--</strong>
+                        <span class="metric-label">Début</span>
+                        <strong id="inc-opened-at">--</strong>
                     </div>
                     <div class="metric-item">
-                        <span class="metric-label">Statut</span>
-                        <strong id="inc-status">--</strong>
-                    </div>
-                    <div class="metric-item">
-                        <span class="metric-label">Durée dynamique</span>
+                        <span class="metric-label">Durée</span>
                         <strong id="inc-duration">--:--:--</strong>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-label">Gravité</span>
+                        <strong id="inc-severity">--</strong>
                     </div>
                     <div class="metric-item">
                         <span class="metric-label">Température min.</span>
@@ -126,19 +206,22 @@
                         <strong id="inc-max-temp">-- °C</strong>
                     </div>
                     <div class="metric-item">
-                        <span class="metric-label">Déclenchement</span>
-                        <strong id="inc-trigger-temp">-- °C</strong>
+                        <span class="metric-label">Statut</span>
+                        <strong id="inc-status">--</strong>
                     </div>
                     <div class="metric-item">
-                        <span class="metric-label">Mesures hors plage</span>
+                        <span class="metric-label">Relevés hors plage</span>
                         <strong id="inc-count">0</strong>
                     </div>
                 </div>
 
                 <div class="incident-columns">
                     <div class="incident-box">
-                        <h3>Prises en charge (ACK)</h3>
-                        <p id="ack-auth-hint" class="muted-text">Connectez-vous pour effectuer un ACK.</p>
+                        <div class="section-header">
+                            <h3>Accusés de réception</h3>
+                            <span id="inc-ack-ratio" class="badge badge-neutral">0/3</span>
+                        </div>
+                        <p id="ack-auth-hint" class="muted-text"></p>
                         <form id="ack-form" class="inline-form hidden">
                             <input
                                 type="text"
@@ -147,15 +230,15 @@
                                 placeholder="Note de prise en charge (facultative)"
                                 aria-label="Note de prise en charge"
                             >
-                            <button type="submit" class="btn btn-primary">Acquitter (ACK)</button>
+                            <button type="submit" id="ack-submit-btn" class="btn btn-primary btn-sm">Confirmer (ACK)</button>
                         </form>
                         <ul id="ack-list" class="history-list"></ul>
                     </div>
 
                     <div class="incident-box">
                         <h3>Commentaires opérateurs</h3>
-                        <p id="comment-auth-hint" class="muted-text">Connectez-vous pour ajouter un commentaire.</p>
-                        <form id="comment-form" class="stack-form hidden">
+                        <p id="comment-auth-hint" class="muted-text hidden">Connectez-vous pour ajouter un commentaire.</p>
+                        <form id="comment-form" class="stack-form">
                             <textarea
                                 id="comment-content-input"
                                 rows="2"
@@ -163,7 +246,7 @@
                                 aria-label="Contenu du commentaire"
                                 required
                             ></textarea>
-                            <button type="submit" class="btn btn-secondary">Ajouter un commentaire</button>
+                            <button type="submit" class="btn btn-secondary btn-sm">Ajouter un commentaire</button>
                         </form>
                         <ul id="comment-list" class="history-list"></ul>
                     </div>
@@ -172,16 +255,17 @@
         </section>
 
         <!-- Graphiques Apache ECharts -->
-        <section class="card charts-section" aria-label="Graphiques historiques">
+        <section class="card charts-section {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="Graphiques historiques">
             <div class="section-header">
                 <div>
-                    <h2>Évolution Température &amp; Humidité</h2>
-                    <p id="chart-period-label" class="muted-text">Période : Tout l'historique (molette ou curseur pour zoomer)</p>
+                    <h2>Graphiques Température &amp; Humidité</h2>
+                    <p id="chart-period-label" class="muted-text">Période : Tout (molette, sélection ou curseur pour zoomer)</p>
                 </div>
                 <div class="button-row">
-                    <button type="button" id="export-png-temp-btn" class="btn btn-outline">PNG Température</button>
-                    <button type="button" id="export-png-hum-btn" class="btn btn-outline">PNG Humidité</button>
-                    <a id="export-csv-btn" href="/api/measurements/export/csv/" class="btn btn-primary">Exporter CSV</a>
+                    <button type="button" id="reset-chart-zoom-btn" class="btn btn-outline btn-sm">Réinitialiser zoom</button>
+                    <button type="button" id="export-png-temp-btn" class="btn btn-outline btn-sm">PNG Température</button>
+                    <button type="button" id="export-png-hum-btn" class="btn btn-outline btn-sm">PNG Humidité</button>
+                    <a id="export-csv-btn" href="/api/measurements/export/csv/" class="btn btn-primary btn-sm">Exporter CSV</a>
                 </div>
             </div>
 
@@ -191,7 +275,7 @@
 
             <div class="charts-grid">
                 <div class="chart-wrapper">
-                    <h3>Température (°C) — Limites configurées</h3>
+                    <h3>Température (°C) — Zone conforme 2–8 °C</h3>
                     <div id="temp-chart" class="chart-canvas"></div>
                 </div>
                 <div class="chart-wrapper">
@@ -199,75 +283,28 @@
                     <div id="humidity-chart" class="chart-canvas"></div>
                 </div>
             </div>
-        </section>
 
-        <!-- Historique et archivage des incidents -->
-        <section class="card" aria-label="Historique des incidents">
-            <div class="section-header">
-                <h2>Historique des incidents</h2>
-                <label class="control-group">
-                    <span>Statut</span>
-                    <select id="incident-status-filter" aria-label="Filtrer les incidents par statut">
-                        <option value="">Tous</option>
-                        <option value="OPEN">Ouverts (OPEN)</option>
-                        <option value="CLOSED">Fermés (CLOSED)</option>
-                        <option value="ARCHIVED">Archivés (ARCHIVED)</option>
-                    </select>
-                </label>
-            </div>
-
-            <div class="table-responsive">
-                <table class="data-table">
-                    <thead>
-                        <tr>
-                            <th>ID</th>
-                            <th>Anomalie</th>
-                            <th>Statut</th>
-                            <th>Ouverture</th>
-                            <th>Durée</th>
-                            <th>Min / Max</th>
-                            <th>ACK / Comm.</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="incidents-table-body">
-                        <tr><td colspan="8" class="empty-cell">Chargement...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-
-            <div id="selected-incident-detail" class="incident-detail-box hidden">
-                <div class="section-header">
-                    <h3 id="detail-incident-title">Détails de l'incident</h3>
-                    <button type="button" id="close-detail-btn" class="btn btn-outline">Fermer</button>
-                </div>
-                <div class="incident-columns">
-                    <div class="incident-box">
-                        <h4>ACK enregistrés</h4>
-                        <ul id="detail-ack-list" class="history-list"></ul>
-                    </div>
-                    <div class="incident-box">
-                        <h4>Commentaires</h4>
-                        <form id="detail-comment-form" class="stack-form hidden">
-                            <textarea
-                                id="detail-comment-input"
-                                rows="2"
-                                placeholder="Ajouter un commentaire sur cet incident..."
-                                required
-                            ></textarea>
-                            <button type="submit" class="btn btn-secondary">Commenter</button>
-                        </form>
-                        <ul id="detail-comment-list" class="history-list"></ul>
-                    </div>
-                </div>
+            <div id="visible-chart-stats" class="visible-stats-grid" aria-label="Statistiques de la période visible">
+                <div class="metric-item"><span class="metric-label">Période visible</span><strong id="stat-visible-period">--</strong></div>
+                <div class="metric-item"><span class="metric-label">Relevés visibles</span><strong id="stat-visible-count">0</strong></div>
+                <div class="metric-item"><span class="metric-label">T° min. visible</span><strong id="stat-visible-min">-- °C</strong></div>
+                <div class="metric-item"><span class="metric-label">T° moy. visible</span><strong id="stat-visible-avg">-- °C</strong></div>
+                <div class="metric-item"><span class="metric-label">T° max. visible</span><strong id="stat-visible-max">-- °C</strong></div>
             </div>
         </section>
 
         <!-- Historique des mesures -->
-        <section class="card" aria-label="Historique des mesures">
+        <section class="card measurements-section {% if active_page == 'archivage' %}page-section-hidden{% endif %}" aria-label="Historique des mesures">
             <div class="section-header">
-                <h2>Historique des mesures</h2>
-                <span id="measurements-count-label" class="muted-text">0 mesure</span>
+                <div>
+                    <h2>Historique des mesures</h2>
+                    <span id="measurements-count-label" class="muted-text">0 mesure</span>
+                </div>
+                <div class="pagination-bar" id="measurements-pagination">
+                    <button type="button" id="meas-prev-btn" class="btn btn-outline btn-sm" disabled>Précédent</button>
+                    <span id="meas-page-label" class="muted-text">Page 1 / 1</span>
+                    <button type="button" id="meas-next-btn" class="btn btn-outline btn-sm" disabled>Suivant</button>
+                </div>
             </div>
 
             <div class="table-responsive">
@@ -279,36 +316,108 @@
                             <th>Capteur</th>
                             <th>Température (°C)</th>
                             <th>Humidité (%)</th>
+                            <th>Source</th>
                         </tr>
                     </thead>
                     <tbody id="measurements-table-body">
-                        <tr><td colspan="5" class="empty-cell">Chargement...</td></tr>
+                        <tr><td colspan="6" class="empty-cell">Chargement...</td></tr>
                     </tbody>
                 </table>
             </div>
         </section>
-    </main>
 
-    <!-- Modale de connexion -->
-    <div id="login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
-        <div class="modal-card">
-            <div class="section-header">
-                <h2 id="login-modal-title">Connexion opérateur</h2>
-                <button type="button" id="close-login-btn" class="btn btn-outline" aria-label="Fermer">✕</button>
+        <!-- Page Archivage des incidents -->
+        <section class="archivage-section {% if active_page != 'archivage' %}page-section-hidden{% endif %}" aria-label="Archivage des incidents">
+            <div class="archive-kpi-grid">
+                <article class="card archive-kpi-card">
+                    <span class="kpi-label">Incidents en cours</span>
+                    <strong id="archive-open-count" class="archive-kpi-value text-alert">0</strong>
+                </article>
+                <article class="card archive-kpi-card">
+                    <span class="kpi-label">Incidents clôturés</span>
+                    <strong id="archive-closed-count" class="archive-kpi-value text-ok">0</strong>
+                </article>
+                <article class="card archive-kpi-card">
+                    <span class="kpi-label">Incidents affichés</span>
+                    <strong id="archive-displayed-count" class="archive-kpi-value">0</strong>
+                </article>
             </div>
-            <form id="login-form" class="stack-form">
-                <label class="field-label">
-                    <span>Identifiant</span>
-                    <input type="text" id="login-username" autocomplete="username" required>
-                </label>
-                <label class="field-label">
-                    <span>Mot de passe</span>
-                    <input type="password" id="login-password" autocomplete="current-password" required>
-                </label>
-                <div id="login-error" class="form-error hidden" role="alert"></div>
-                <button type="submit" class="btn btn-primary">Se connecter</button>
-            </form>
-        </div>
-    </div>
+
+            <div class="card">
+                <div class="section-header">
+                    <h2>Liste des incidents</h2>
+                    <div class="archive-filter-bar">
+                        <label class="control-group">
+                            <span>Statut</span>
+                            <select id="incident-status-filter" aria-label="Filtrer les incidents par statut">
+                                <option value="">Tous</option>
+                                <option value="CLOSED_ALL">Clôturés</option>
+                                <option value="OPEN">Ouverts (OPEN)</option>
+                                <option value="CLOSED">Fermés (CLOSED)</option>
+                                <option value="ARCHIVED">Archivés (ARCHIVED)</option>
+                            </select>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Numéro</th>
+                                <th>Source</th>
+                                <th>Début</th>
+                                <th>Fin</th>
+                                <th>Durée</th>
+                                <th>État</th>
+                                <th>Gravité</th>
+                                <th>Accusés</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="incidents-table-body">
+                            <tr><td colspan="9" class="empty-cell">Chargement...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div id="selected-incident-detail" class="incident-detail-box hidden">
+                    <div class="section-header">
+                        <h3 id="detail-incident-title">Détails de l'incident</h3>
+                        <button type="button" id="close-detail-btn" class="btn btn-outline btn-sm">Fermer</button>
+                    </div>
+                    <div id="detail-summary-metrics" class="incident-metrics">
+                        <div class="metric-item"><span class="metric-label">Début</span><strong id="detail-opened-at">--</strong></div>
+                        <div class="metric-item"><span class="metric-label">Fin</span><strong id="detail-closed-at">--</strong></div>
+                        <div class="metric-item"><span class="metric-label">Durée</span><strong id="detail-duration">--</strong></div>
+                        <div class="metric-item"><span class="metric-label">T° min / max</span><strong id="detail-minmax">--</strong></div>
+                    </div>
+                    <div class="incident-columns">
+                        <div class="incident-box">
+                            <h4>Accusés de réception (<span id="detail-ack-ratio">0/3</span>)</h4>
+                            <ul id="detail-ack-list" class="history-list"></ul>
+                        </div>
+                        <div class="incident-box">
+                            <h4>Commentaires</h4>
+                            <form id="detail-comment-form" class="stack-form hidden">
+                                <textarea
+                                    id="detail-comment-input"
+                                    rows="2"
+                                    placeholder="Ajouter un commentaire sur cet incident..."
+                                    required
+                                ></textarea>
+                                <button type="submit" class="btn btn-secondary btn-sm">Commenter</button>
+                            </form>
+                            <ul id="detail-comment-list" class="history-list"></ul>
+                        </div>
+                    </div>
+                    <div class="incident-box detail-notifications-box">
+                        <h4>Journal des notifications</h4>
+                        <ul id="detail-notification-list" class="history-list"></ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
 </body>
 </html>

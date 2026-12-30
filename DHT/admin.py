@@ -6,7 +6,9 @@ from .models import (
     Incident,
     Measurement,
     Notification,
+    OperatorProfile,
     Refrigerator,
+    Reglages,
     Sensor,
 )
 
@@ -112,17 +114,19 @@ class MeasurementAdmin(_ReadOnlyLogAdmin):
         "id",
         "refrigerator",
         "sensor",
+        "source",
         "temperature",
         "humidity",
         "recorded_at",
     )
-    list_filter = ("refrigerator", "sensor", "recorded_at")
+    list_filter = ("source", "refrigerator", "sensor", "recorded_at")
     search_fields = ("refrigerator__code", "sensor__device_uid")
     list_select_related = ("refrigerator", "sensor")
     readonly_fields = (
         "id",
         "refrigerator",
         "sensor",
+        "source",
         "temperature",
         "humidity",
         "recorded_at",
@@ -135,6 +139,7 @@ class IncidentAdmin(_ReadOnlyLogAdmin):
     list_display = (
         "id",
         "refrigerator",
+        "source",
         "status",
         "severity",
         "escalation_level",
@@ -144,6 +149,7 @@ class IncidentAdmin(_ReadOnlyLogAdmin):
         "duration_seconds",
     )
     list_filter = (
+        "source",
         "status",
         "severity",
         "is_acknowledged",
@@ -155,6 +161,7 @@ class IncidentAdmin(_ReadOnlyLogAdmin):
     readonly_fields = (
         "id",
         "refrigerator",
+        "source",
         "status",
         "severity",
         "escalation_level",
@@ -223,6 +230,7 @@ class NotificationAdmin(_ReadOnlyLogAdmin):
     list_display = (
         "id",
         "incident",
+        "measurement",
         "notification_type",
         "escalation_level",
         "recipient_role",
@@ -245,10 +253,11 @@ class NotificationAdmin(_ReadOnlyLogAdmin):
         "recipient_address",
         "recipient_user__username",
     )
-    list_select_related = ("incident", "incident__refrigerator", "recipient_user")
+    list_select_related = ("incident", "incident__refrigerator", "measurement", "recipient_user")
     readonly_fields = (
         "id",
         "incident",
+        "measurement",
         "recipient_user",
         "notification_type",
         "escalation_level",
@@ -262,3 +271,72 @@ class NotificationAdmin(_ReadOnlyLogAdmin):
         "completed_at",
     )
     ordering = ("-attempted_at", "-id")
+
+
+@admin.register(OperatorProfile)
+class OperatorProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "display_role", "user_email", "telegram_chat_id", "updated_at")
+    search_fields = ("user__username", "user__email", "telegram_chat_id")
+    list_select_related = ("user",)
+    readonly_fields = ("updated_at",)
+    ordering = ("user__username",)
+
+    @admin.display(description="Rôle")
+    def display_role(self, obj):
+        return obj.role
+
+    @admin.display(description="Email")
+    def user_email(self, obj):
+        return obj.user.email
+
+
+class ReglagesAdminForm(forms.ModelForm):
+    """Valide les seuils et la période du singleton Réglages."""
+
+    class Meta:
+        model = Reglages
+        fields = "__all__"
+
+    def clean(self):
+        cleaned_data = super().clean()
+        t_min = cleaned_data.get("t_min")
+        t_max = cleaned_data.get("t_max")
+        periode = cleaned_data.get("periode")
+        if t_min is not None and t_max is not None and t_min >= t_max:
+            raise forms.ValidationError(
+                "La température minimale doit être strictement inférieure à la température maximale."
+            )
+        if periode is not None and periode < 1:
+            raise forms.ValidationError(
+                "La période de mesure doit être supérieure ou égale à 1 seconde."
+            )
+        return cleaned_data
+
+
+@admin.register(Reglages)
+class ReglagesAdmin(admin.ModelAdmin):
+    form = ReglagesAdminForm
+    list_display = (
+        "t_min",
+        "t_max",
+        "periode",
+        "mode_simulation",
+        "alertes_reelles",
+        "updated_at",
+    )
+    readonly_fields = ("updated_at",)
+
+    def has_add_permission(self, request):
+        return not Reglages.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        primary = Refrigerator.objects.filter(code="FRIGO-01").first()
+        if primary is not None:
+            Refrigerator.objects.filter(pk=primary.pk).update(
+                min_temp=obj.t_min,
+                max_temp=obj.t_max,
+            )

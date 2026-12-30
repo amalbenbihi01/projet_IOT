@@ -1,6 +1,14 @@
 from django.utils import timezone
 from rest_framework import serializers
-from .models import Acknowledgment, Comment, Incident, Measurement, Refrigerator
+from .models import (
+    Acknowledgment,
+    Comment,
+    Incident,
+    Measurement,
+    Notification,
+    Refrigerator,
+    RoleChoices,
+)
 
 
 class DHT11serialize(serializers.ModelSerializer):
@@ -37,6 +45,7 @@ class MeasurementHistorySerializer(serializers.ModelSerializer):
             "sensor_uid",
             "temperature",
             "humidity",
+            "source",
             "recorded_at",
         ]
 
@@ -58,14 +67,41 @@ class CommentCreateSerializer(serializers.Serializer):
 
 class CommentSerializer(serializers.ModelSerializer):
     username = serializers.CharField(source="user.username", read_only=True)
+    author_role = serializers.SerializerMethodField()
 
     class Meta:
         model = Comment
-        fields = ["id", "incident_id", "username", "content", "created_at"]
+        fields = ["id", "incident_id", "username", "author_role", "content", "created_at"]
+
+    def get_author_role(self, obj):
+        group_names = set(obj.user.groups.values_list("name", flat=True))
+        for role in (RoleChoices.CEO, RoleChoices.MANAGER, RoleChoices.TECHNICIAN):
+            if role in group_names:
+                return role
+        return RoleChoices.TECHNICIAN
+
+
+class NotificationLogSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = [
+            "id",
+            "measurement_id",
+            "notification_type",
+            "escalation_level",
+            "recipient_role",
+            "channel",
+            "recipient_address",
+            "delivery_status",
+            "error_detail",
+            "attempted_at",
+            "completed_at",
+        ]
 
 
 class OpenIncidentSummarySerializer(serializers.ModelSerializer):
     duration_seconds = serializers.SerializerMethodField()
+    temporal_severity = serializers.CharField(read_only=True)
     acknowledgments = AcknowledgmentSerializer(many=True, read_only=True)
     comments = CommentSerializer(many=True, read_only=True)
 
@@ -73,8 +109,10 @@ class OpenIncidentSummarySerializer(serializers.ModelSerializer):
         model = Incident
         fields = [
             "id",
+            "source",
             "status",
             "severity",
+            "temporal_severity",
             "escalation_level",
             "is_acknowledged",
             "opened_at",
@@ -88,10 +126,7 @@ class OpenIncidentSummarySerializer(serializers.ModelSerializer):
         ]
 
     def get_duration_seconds(self, obj):
-        if obj.status != Incident.Status.OPEN:
-            return obj.duration_seconds
-        now = timezone.now()
-        return max(0, int((now - obj.opened_at).total_seconds()))
+        return obj.get_effective_duration_seconds()
 
 
 class IncidentDetailSerializer(OpenIncidentSummarySerializer):
@@ -99,6 +134,7 @@ class IncidentDetailSerializer(OpenIncidentSummarySerializer):
     archived_by_username = serializers.CharField(
         source="archived_by.username", read_only=True, default=None
     )
+    notifications = NotificationLogSerializer(many=True, read_only=True)
 
     class Meta(OpenIncidentSummarySerializer.Meta):
         fields = [
@@ -108,6 +144,7 @@ class IncidentDetailSerializer(OpenIncidentSummarySerializer):
             "closed_at",
             "archived_at",
             "archived_by_username",
+            "notifications",
         ]
 
 

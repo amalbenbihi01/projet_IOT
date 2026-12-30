@@ -1,15 +1,144 @@
+from datetime import timedelta
 import json
 import logging
 import math
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import F, Value
 from django.db.models.functions import Greatest, Least
 from django.utils import timezone
-from .models import Incident, Measurement, Sensor
+from .models import Incident, Measurement, MeasurementSource, Refrigerator, Reglages, Sensor
 from .notifications import process_incident_escalations, send_resolution_notifications
 
 logger = logging.getLogger(__name__)
 DEFAULT_DEVICE_UID = "esp8266-001"
+MIN_PLAUSIBLE_TEMP_C = -50.0
+MAX_PLAUSIBLE_TEMP_C = 100.0
+MIN_PLAUSIBLE_HUMIDITY = 0.0
+MAX_PLAUSIBLE_HUMIDITY = 100.0
+SIMULATION_TICK_SECONDS = 20
+
+SIMULATION_TEMPERATURES = (
+    4.8,
+    5.4,
+    7.5,
+    8.4,
+    9.2,
+    10.1,
+    10.8,
+    11.2,
+    10.7,
+    10.3,
+    9.4,
+    8.6,
+    7.1,
+    6.2,
+    5.1,
+)
+
+SIMULATION_HUMIDITIES = (
+    68.0,
+    69.0,
+    71.0,
+    71.0,
+    72.0,
+    73.0,
+    68.0,
+    69.0,
+    70.0,
+    71.0,
+    72.0,
+    73.0,
+    68.0,
+    69.0,
+    70.0,
+)
+
+
+def trigger_simulation_tick(*, refrigerator=None, now=None):
+    """Déclenche un relevé simulé toutes les 20 s avec garde-fou anti-doublon multi-onglets."""
+    current_time = now or timezone.now()
+    reglages = Reglages.get_solo()
+    if not reglages.mode_simulation:
+        return {"created": False, "mode_simulation": False, "reason": "simulation_disabled"}
+
+    fridge = refrigerator
+    if fridge is None:
+        fridge = (
+            Refrigerator.objects.filter(is_active=True).order_by("id").first()
+            or Refrigerator.objects.order_by("id").first()
+        )
+    if fridge is None or not fridge.is_active:
+        return {"created": False, "mode_simulation": True, "reason": "no_active_refrigerator"}
+
+    sensor = (
+        Sensor.objects.filter(refrigerator=fridge, is_active=True)
+        .order_by("id")
+        .first()
+    )
+    if sensor is None:
+        return {"created": False, "mode_simulation": True, "reason": "no_active_sensor"}
+
+    with transaction.atomic():
+        # Verrou logique par lecture du dernier relevé simulé dans la transaction
+        Reglages.objects.select_for_update().filter(pk=reglages.pk).first()
+        last_sim = (
+            Measurement.objects.filter(
+                refrigerator=fridge,
+                source=MeasurementSource.SIMULATION,
+            )
+            .order_by("-recorded_at", "-id")
+            .first()
+        )
+        if last_sim is not None:
+            elapsed = (current_time - last_sim.recorded_at).total_seconds()
+            if elapsed < SIMULATION_TICK_SECONDS:
+                return {
+                    "created": False,
+                    "mode_simulation": True,
+                    "reason": "cooldown_active",
+                    "retry_after_seconds": max(1, int(math.ceil(SIMULATION_TICK_SECONDS - elapsed))),
+                }
+
+        sim_count = Measurement.objects.filter(
+            refrigerator=fridge,
+            source=MeasurementSource.SIMULATION,
+        ).count()
+        idx = sim_count % len(SIMULATION_TEMPERATURES)
+        temperature = SIMULATION_TEMPERATURES[idx]
+        humidity = SIMULATION_HUMIDITIES[idx]
+
+    measurement = ingest_measurement(
+        temperature=temperature,
+        humidity=humidity,
+        device_uid=sensor.device_uid,
+        allow_default_device=False,
+        source=MeasurementSource.SIMULATION,
+    )
+    if now is not None:
+        Measurement.objects.filter(pk=measurement.pk).update(recorded_at=current_time)
+        measurement.refresh_from_db()
+
+    return {
+        "created": True,
+        "mode_simulation": True,
+        "cycle_index": idx,
+        "measurement_id": measurement.pk,
+        "temperature": measurement.temperature,
+        "humidity": measurement.humidity,
+    }
+
+
+def get_effective_sensor_period_seconds():
+    """Retourne la période nominale du capteur réel (indépendante de la simulation)."""
+    try:
+        reglages = Reglages.get_solo()
+        if reglages.periode and reglages.periode >= 1:
+            return int(reglages.periode)
+    except Exception:
+        pass
+    interval_min = getattr(settings, "MEASUREMENT_INTERVAL_MINUTES", 20)
+    return max(1, int(interval_min) * 60)
 
 
 class SensorNotFoundError(Exception):
@@ -29,10 +158,13 @@ class MqttPayloadError(InactiveEntityError):
     """Levée lorsqu'un payload JSON MQTT est malformé ou invalide."""
 
 
-def _update_open_incident(refrigerator, temperature, severity):
-    """Met à jour atomiquement l'incident OPEN d'un réfrigérateur."""
+def _update_open_incident(
+    refrigerator, temperature, severity, source=MeasurementSource.REAL
+):
+    """Met à jour atomiquement l'incident OPEN d'un réfrigérateur pour une source donnée."""
     return Incident.objects.filter(
         refrigerator=refrigerator,
+        source=source,
         status=Incident.Status.OPEN,
     ).update(
         severity=severity,
@@ -43,8 +175,9 @@ def _update_open_incident(refrigerator, temperature, severity):
 
 
 def process_measurement_incident_with_status(measurement):
-    """Gère l'incident lié à une mesure et indique si une fermeture effective a eu lieu."""
+    """Gère l'incident lié à une mesure (par source) et indique si une fermeture a eu lieu."""
     refrigerator = measurement.refrigerator
+    source = measurement.source
     temperature = measurement.temperature
 
     if temperature < refrigerator.min_temp:
@@ -57,6 +190,7 @@ def process_measurement_incident_with_status(measurement):
     if severity is None:
         open_incident = Incident.objects.filter(
             refrigerator=refrigerator,
+            source=source,
             status=Incident.Status.OPEN,
         ).first()
         if open_incident is None:
@@ -77,13 +211,18 @@ def process_measurement_incident_with_status(measurement):
             closed_at=closed_at,
             duration_seconds=duration_seconds,
         )
+        if updated == 1 and source == MeasurementSource.SIMULATION:
+            Reglages.objects.filter(pk=1, alertes_reelles=True).update(
+                alertes_reelles=False
+            )
         return Incident.objects.get(pk=open_incident.pk), updated == 1
 
-    updated = _update_open_incident(refrigerator, temperature, severity)
+    updated = _update_open_incident(refrigerator, temperature, severity, source=source)
     if updated > 0:
         return (
             Incident.objects.filter(
                 refrigerator=refrigerator,
+                source=source,
                 status=Incident.Status.OPEN,
             ).first(),
             False,
@@ -94,6 +233,7 @@ def process_measurement_incident_with_status(measurement):
             return (
                 Incident.objects.create(
                     refrigerator=refrigerator,
+                    source=source,
                     status=Incident.Status.OPEN,
                     severity=severity,
                     trigger_temp=temperature,
@@ -104,10 +244,11 @@ def process_measurement_incident_with_status(measurement):
                 False,
             )
     except IntegrityError:
-        _update_open_incident(refrigerator, temperature, severity)
+        _update_open_incident(refrigerator, temperature, severity, source=source)
         return (
             Incident.objects.filter(
                 refrigerator=refrigerator,
+                source=source,
                 status=Incident.Status.OPEN,
             ).first(),
             False,
@@ -189,16 +330,31 @@ def parse_mqtt_measurement_payload(raw_payload):
     }
 
 
+def _validate_physical_bounds(temp_val, hum_val):
+    if not (MIN_PLAUSIBLE_TEMP_C <= temp_val <= MAX_PLAUSIBLE_TEMP_C):
+        raise InactiveEntityError(
+            "temperature",
+            f"La température doit être comprise entre {MIN_PLAUSIBLE_TEMP_C} et {MAX_PLAUSIBLE_TEMP_C} °C.",
+        )
+    if not (MIN_PLAUSIBLE_HUMIDITY <= hum_val <= MAX_PLAUSIBLE_HUMIDITY):
+        raise InactiveEntityError(
+            "humidity",
+            f"L'humidité doit être comprise entre {MIN_PLAUSIBLE_HUMIDITY} et {MAX_PLAUSIBLE_HUMIDITY} %.",
+        )
+
+
 def ingest_measurement(
     *,
     temperature,
     humidity,
     device_uid=None,
     allow_default_device=True,
+    source=MeasurementSource.REAL,
 ):
     """Valide, enregistre une mesure et déclenche incidents et notifications."""
     temp_val = _parse_finite_float(temperature, "temperature")
     hum_val = _parse_finite_float(humidity, "humidity")
+    _validate_physical_bounds(temp_val, hum_val)
     resolved_uid = _normalize_device_uid(device_uid, allow_default=allow_default_device)
 
     sensor = (
@@ -222,16 +378,17 @@ def ingest_measurement(
             sensor=sensor,
             temperature=temp_val,
             humidity=hum_val,
+            source=source,
         )
-        Sensor.objects.filter(pk=sensor.pk).update(last_seen_at=instance.recorded_at)
-
-    incident, closed_now = process_measurement_incident_with_status(instance)
+        if source == MeasurementSource.REAL:
+            Sensor.objects.filter(pk=sensor.pk).update(last_seen_at=instance.recorded_at)
+        incident, closed_now = process_measurement_incident_with_status(instance)
 
     try:
         if closed_now and incident is not None:
-            send_resolution_notifications(incident)
+            send_resolution_notifications(incident, measurement=instance)
         elif incident is not None and incident.status == Incident.Status.OPEN:
-            process_incident_escalations(incident)
+            process_incident_escalations(incident, measurement=instance)
     except Exception:
         logger.exception(
             "Erreur inattendue lors du traitement des notifications de l'incident."

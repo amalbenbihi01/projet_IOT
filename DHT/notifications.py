@@ -9,16 +9,26 @@ from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 import telebot
-from .models import Incident, Notification, RoleChoices
+from .models import (
+    Incident,
+    MeasurementSource,
+    Notification,
+    Reglages,
+    RoleChoices,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
-ESCALATION_RULES = (
-    (1, RoleChoices.TECHNICIAN, 0),
-    (2, RoleChoices.MANAGER, 3600),
-    (3, RoleChoices.CEO, 7200),
+# Paliers d'escalade par nombre de relevés hors plage :
+# 1..3 -> Technicien, 4..6 -> Technicien + Manager, >=7 -> Technicien + Manager + CEO.
+ESCALATION_COUNT_RULES = (
+    (1, 3, 1, (RoleChoices.TECHNICIAN,)),
+    (4, 6, 2, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER)),
+    (7, None, 3, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER, RoleChoices.CEO)),
 )
+
+DEMO_REAL_ALERT_COUNTS = (1, 4, 7)
 
 ROLE_EMAIL_SETTING_MAP = {
     RoleChoices.TECHNICIAN: "EMAIL_TECHNICIAN",
@@ -39,6 +49,16 @@ def ensure_role_groups():
     """Crée de manière idempotente les groupes Django TECHNICIAN, MANAGER et CEO."""
     for role in (RoleChoices.TECHNICIAN, RoleChoices.MANAGER, RoleChoices.CEO):
         Group.objects.get_or_create(name=role)
+
+
+def resolve_escalation_for_count(out_of_range_count):
+    """Retourne (escalation_level, tuple_des_roles) selon le compteur hors plage."""
+    count = max(1, int(out_of_range_count or 1))
+    if count <= 3:
+        return 1, (RoleChoices.TECHNICIAN,)
+    if count <= 6:
+        return 2, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER)
+    return 3, (RoleChoices.TECHNICIAN, RoleChoices.MANAGER, RoleChoices.CEO)
 
 
 def _is_valid_email(value):
@@ -76,7 +96,27 @@ def get_email_recipients(role):
 
 
 def get_telegram_recipients(role):
-    """Retourne [(chat_id, None), ...] pour le rôle demandé depuis la configuration."""
+    """Retourne [(chat_id, user|None), ...] depuis OperatorProfile ou fallback .env."""
+    group, _ = Group.objects.get_or_create(name=role)
+    recipients = []
+    seen = set()
+
+    active_users = (
+        User.objects.filter(groups=group, is_active=True)
+        .select_related("operator_profile")
+        .order_by("id")
+    )
+    for user in active_users:
+        profile = getattr(user, "operator_profile", None)
+        chat_id = (profile.telegram_chat_id if profile else "") or ""
+        chat_id = chat_id.strip()
+        if chat_id and chat_id not in seen:
+            seen.add(chat_id)
+            recipients.append((chat_id, user))
+
+    if recipients:
+        return recipients
+
     setting_name = ROLE_TELEGRAM_SETTING_MAP.get(role)
     chat_id = (getattr(settings, setting_name, "") or "").strip() if setting_name else ""
     if chat_id:
@@ -113,9 +153,23 @@ def _sanitize_error(exc):
     return detail[:1000]
 
 
+def _format_duration_human(total_seconds):
+    sec = max(0, int(total_seconds or 0))
+    hours, rem = divmod(sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _build_incident_url(incident):
+    base = (getattr(settings, "SITE_BASE_URL", "") or "").strip().rstrip("/")
+    path = f"/archivage/?incident={incident.pk}"
+    return f"{base}{path}" if base else path
+
+
 def _deliver_notification(
     *,
     incident,
+    measurement=None,
     notification_type,
     escalation_level,
     recipient_role,
@@ -129,41 +183,60 @@ def _deliver_notification(
     if not recipient_address:
         return None
 
-    already_sent = Notification.objects.filter(
-        incident=incident,
-        notification_type=notification_type,
-        escalation_level=escalation_level,
-        channel=channel,
-        recipient_address=recipient_address,
-        delivery_status=Notification.DeliveryStatus.SENT,
-    ).exists()
+    if measurement is not None:
+        already_sent = Notification.objects.filter(
+            incident=incident,
+            measurement=measurement,
+            notification_type=notification_type,
+            recipient_role=recipient_role,
+            channel=channel,
+            recipient_address=recipient_address,
+            delivery_status__in=[
+                Notification.DeliveryStatus.SENT,
+                Notification.DeliveryStatus.SIMULATED,
+            ],
+        ).exists()
+    else:
+        already_sent = Notification.objects.filter(
+            incident=incident,
+            measurement__isnull=True,
+            notification_type=notification_type,
+            escalation_level=escalation_level,
+            channel=channel,
+            recipient_address=recipient_address,
+            delivery_status=Notification.DeliveryStatus.SENT,
+        ).exists()
+
     if already_sent:
         return None
 
-    pending_timeout = getattr(
-        settings,
-        "NOTIFICATION_PENDING_TIMEOUT_SECONDS",
-        DEFAULT_PENDING_TIMEOUT_SECONDS,
-    )
-    stale_cutoff = timezone.now() - timedelta(seconds=pending_timeout)
-    Notification.objects.filter(
-        incident=incident,
-        notification_type=notification_type,
-        escalation_level=escalation_level,
-        channel=channel,
-        recipient_address=recipient_address,
-        delivery_status=Notification.DeliveryStatus.PENDING,
-        attempted_at__lte=stale_cutoff,
-    ).update(
-        delivery_status=Notification.DeliveryStatus.FAILED,
-        completed_at=timezone.now(),
-        error_detail="Tentative PENDING expirée (interruption inattendue).",
-    )
+    if measurement is None:
+        pending_timeout = getattr(
+            settings,
+            "NOTIFICATION_PENDING_TIMEOUT_SECONDS",
+            DEFAULT_PENDING_TIMEOUT_SECONDS,
+        )
+        stale_cutoff = timezone.now() - timedelta(seconds=pending_timeout)
+        Notification.objects.filter(
+            incident=incident,
+            measurement__isnull=True,
+            notification_type=notification_type,
+            escalation_level=escalation_level,
+            channel=channel,
+            recipient_address=recipient_address,
+            delivery_status=Notification.DeliveryStatus.PENDING,
+            attempted_at__lte=stale_cutoff,
+        ).update(
+            delivery_status=Notification.DeliveryStatus.FAILED,
+            completed_at=timezone.now(),
+            error_detail="Tentative PENDING expirée (interruption inattendue).",
+        )
 
     try:
         with transaction.atomic():
             notif = Notification.objects.create(
                 incident=incident,
+                measurement=measurement,
                 recipient_user=recipient_user,
                 notification_type=notification_type,
                 escalation_level=escalation_level,
@@ -225,49 +298,116 @@ def _deliver_notification(
     return Notification.objects.get(pk=notif.pk)
 
 
-def _build_alert_message(incident, role, level):
+def _record_simulated_notification(
+    *,
+    incident,
+    measurement=None,
+    notification_type,
+    escalation_level,
+    recipient_role,
+    message,
+):
+    """Journalise une notification simulée sans effectuer aucun envoi réel."""
+    target_address = f"simulation:{recipient_role.lower()}"
+    try:
+        with transaction.atomic():
+            return Notification.objects.create(
+                incident=incident,
+                measurement=measurement,
+                recipient_user=None,
+                notification_type=notification_type,
+                escalation_level=escalation_level,
+                recipient_role=recipient_role,
+                channel=Notification.Channel.SIMULATION,
+                recipient_address=target_address,
+                message=message,
+                delivery_status=Notification.DeliveryStatus.SIMULATED,
+                completed_at=timezone.now(),
+                error_detail="",
+            )
+    except IntegrityError:
+        return None
+
+
+def _build_alert_message(incident, role, level, measurement=None, now=None):
     fridge = incident.refrigerator
+    current_temp = (
+        measurement.temperature if measurement is not None else incident.trigger_temp
+    )
+    duration_sec = incident.get_effective_duration_seconds(now=now)
+    opened_str = timezone.localtime(incident.opened_at).strftime("%Y-%m-%d %H:%M:%S")
+    source_tag = " [SIMULATION]" if incident.source == MeasurementSource.SIMULATION else ""
+    incident_url = _build_incident_url(incident)
     return (
-        f"[Alerte N{level} - {role}] Réfrigérateur {fridge.code} ({fridge.name}) : "
-        f"température hors plage ({incident.min_temp_observed} °C .. {incident.max_temp_observed} °C, "
-        f"plage autorisée {fridge.min_temp}..{fridge.max_temp} °C, "
-        f"sévérité={incident.severity}, incident #{incident.pk})."
+        f"[Alerte N{level} - {role}{source_tag}] Incident #{incident.pk} | "
+        f"Réfrigérateur {fridge.code} ({fridge.name}) : "
+        f"température actuelle={current_temp:.1f} °C "
+        f"(min/max observés {incident.min_temp_observed:.1f}..{incident.max_temp_observed:.1f} °C, "
+        f"plage autorisée {fridge.min_temp:.1f}..{fridge.max_temp:.1f} °C, "
+        f"relevé hors plage #{incident.out_of_range_count}). "
+        f"Début : {opened_str}, durée : {_format_duration_human(duration_sec)} ({duration_sec} s). "
+        f"Lien : {incident_url}"
     )
 
 
 def _build_resolution_message(incident):
     fridge = incident.refrigerator
+    duration_sec = incident.get_effective_duration_seconds()
+    opened_str = timezone.localtime(incident.opened_at).strftime("%Y-%m-%d %H:%M:%S")
+    source_tag = " [SIMULATION]" if incident.source == MeasurementSource.SIMULATION else ""
+    incident_url = _build_incident_url(incident)
     return (
-        f"[Retour à la normale] Réfrigérateur {fridge.code} ({fridge.name}) : "
-        f"incident #{incident.pk} clôturé automatiquement "
-        f"(durée={incident.duration_seconds} s, plage {fridge.min_temp}..{fridge.max_temp} °C)."
+        f"[Retour à la normale{source_tag}] Incident #{incident.pk} clôturé | "
+        f"Réfrigérateur {fridge.code} ({fridge.name}) : "
+        f"plage {fridge.min_temp:.1f}..{fridge.max_temp:.1f} °C, "
+        f"début {opened_str}, durée {_format_duration_human(duration_sec)} ({duration_sec} s). "
+        f"Lien : {incident_url}"
     )
 
 
-def process_incident_escalations(incident, now=None):
-    """Vérifie et déclenche les paliers d'escalade dus pour un incident OPEN."""
+def process_incident_escalations(incident, measurement=None, now=None):
+    """Déclenche les alertes selon le compteur hors plage (1-3 Tech, 4-6 +Mgr, >=7 +CEO)."""
     incident.refresh_from_db()
     if incident.status != Incident.Status.OPEN:
         return 0
 
     current_time = now or timezone.now()
-    elapsed_seconds = (current_time - incident.opened_at).total_seconds()
-    highest_reached_level = incident.escalation_level
+    count = max(1, int(incident.out_of_range_count or 1))
+    level, target_roles = resolve_escalation_for_count(count)
+
+    is_simulation = incident.source == MeasurementSource.SIMULATION
+    send_real_in_sim = False
+    reglages = None
+    if is_simulation:
+        reglages = Reglages.get_solo()
+        send_real_in_sim = bool(
+            reglages.alertes_reelles and count in DEMO_REAL_ALERT_COUNTS
+        )
+
     sent_count = 0
+    for role in target_roles:
+        subject = f"Alerte Cold Chain N{level} - {incident.refrigerator.code} (Incident #{incident.pk})"
+        message = _build_alert_message(
+            incident, role, level, measurement=measurement, now=current_time
+        )
 
-    for level, role, threshold_seconds in ESCALATION_RULES:
-        if elapsed_seconds < threshold_seconds:
+        if is_simulation and not send_real_in_sim:
+            sim_notif = _record_simulated_notification(
+                incident=incident,
+                measurement=measurement,
+                notification_type=Notification.NotificationType.ALERT,
+                escalation_level=level,
+                recipient_role=role,
+                message=message,
+            )
+            if sim_notif is not None:
+                sent_count += 1
             continue
-
-        if level > highest_reached_level:
-            highest_reached_level = level
-
-        subject = f"Alerte Cold Chain N{level} - {incident.refrigerator.code}"
-        message = _build_alert_message(incident, role, level)
 
         for email_address, user in get_email_recipients(role):
             result = _deliver_notification(
                 incident=incident,
+                measurement=measurement,
                 notification_type=Notification.NotificationType.ALERT,
                 escalation_level=level,
                 recipient_role=role,
@@ -283,6 +423,7 @@ def process_incident_escalations(incident, now=None):
         for chat_id, user in get_telegram_recipients(role):
             result = _deliver_notification(
                 incident=incident,
+                measurement=measurement,
                 notification_type=Notification.NotificationType.ALERT,
                 escalation_level=level,
                 recipient_role=role,
@@ -295,18 +436,23 @@ def process_incident_escalations(incident, now=None):
             if result and result.delivery_status == Notification.DeliveryStatus.SENT:
                 sent_count += 1
 
-    if highest_reached_level > incident.escalation_level:
+    if send_real_in_sim and count >= 7 and reglages is not None:
+        Reglages.objects.filter(pk=reglages.pk, alertes_reelles=True).update(
+            alertes_reelles=False
+        )
+
+    if level > incident.escalation_level:
         Incident.objects.filter(
             pk=incident.pk,
-            escalation_level__lt=highest_reached_level,
-        ).update(escalation_level=highest_reached_level)
+            escalation_level__lt=level,
+        ).update(escalation_level=level)
         incident.refresh_from_db()
 
     return sent_count
 
 
-def send_resolution_notifications(incident):
-    """Envoie la notification Retour à la normale aux destinataires alertés avec succès."""
+def send_resolution_notifications(incident, measurement=None):
+    """Envoie ou simule la notification Retour à la normale à la clôture d'un incident."""
     incident.refresh_from_db()
     if incident.status != Incident.Status.CLOSED:
         return 0
@@ -327,16 +473,24 @@ def send_resolution_notifications(incident):
         if key not in unique_targets:
             unique_targets[key] = alert
 
-    if not unique_targets:
-        return 0
-
-    subject = f"Retour à la normale - {incident.refrigerator.code}"
+    subject = f"Retour à la normale - {incident.refrigerator.code} (Incident #{incident.pk})"
     message = _build_resolution_message(incident)
     sent_count = 0
 
     for alert in unique_targets.values():
+        already_resolved = Notification.objects.filter(
+            incident=incident,
+            notification_type=Notification.NotificationType.RESOLUTION,
+            channel=alert.channel,
+            recipient_address=alert.recipient_address,
+            delivery_status=Notification.DeliveryStatus.SENT,
+        ).exists()
+        if already_resolved:
+            continue
+
         result = _deliver_notification(
             incident=incident,
+            measurement=measurement,
             notification_type=Notification.NotificationType.RESOLUTION,
             escalation_level=0,
             recipient_role=alert.recipient_role,
@@ -348,5 +502,35 @@ def send_resolution_notifications(incident):
         )
         if result and result.delivery_status == Notification.DeliveryStatus.SENT:
             sent_count += 1
+
+    if incident.source == MeasurementSource.SIMULATION and not unique_targets:
+        sim_roles = (
+            Notification.objects.filter(
+                incident=incident,
+                notification_type=Notification.NotificationType.ALERT,
+                delivery_status=Notification.DeliveryStatus.SIMULATED,
+            )
+            .values_list("recipient_role", flat=True)
+            .distinct()
+        )
+        for role in sim_roles:
+            already_sim_res = Notification.objects.filter(
+                incident=incident,
+                notification_type=Notification.NotificationType.RESOLUTION,
+                recipient_role=role,
+                channel=Notification.Channel.SIMULATION,
+                delivery_status=Notification.DeliveryStatus.SIMULATED,
+            ).exists()
+            if not already_sim_res:
+                sim_res = _record_simulated_notification(
+                    incident=incident,
+                    measurement=measurement,
+                    notification_type=Notification.NotificationType.RESOLUTION,
+                    escalation_level=0,
+                    recipient_role=role,
+                    message=message,
+                )
+                if sim_res is not None:
+                    sent_count += 1
 
     return sent_count

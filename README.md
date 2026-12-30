@@ -1,132 +1,99 @@
-# COLD CHAIN — Surveillance Température & Humidité (Django REST + Gmail + Telegram)
+# Cold Chain Monitoring — Surveillance Chaîne du Froid (2–8 °C)
 
-Projet universitaire IoT / Cold Chain permettant de collecter les mesures de température et d'humidité (capteur DHT11 / client HTTP), de les stocker dans une base SQLite via une API Django REST, et d'envoyer automatiquement des alertes par Gmail et Telegram lorsque la température dépasse **25 °C**.
+Application web de surveillance thermique médicale (**2 à 8 °C**) construite avec **Django**, **Django REST Framework**, **SQLite**, **Apache ECharts**, **Machine Learning (`RandomForestRegressor` C1)** et notifications **Gmail + Telegram**.
 
 ---
 
 ## Architecture du projet
 
-```text
-Client HTTP / ESP8266 ──(POST /post/)──▶ API Django REST (DHT) ──▶ SQLite (db.sqlite3)
-                                               │
-                                    si temperature > 25 °C
-                                       ┌───────┴───────┐
-                                       ▼               ▼
-                                 Gmail (SMTP)     Telegram Bot
-```
-
-### Structure des fichiers
-
-- `manage.py` : utilitaire en ligne de commande Django.
-- `projet/` : configuration principale du projet (`settings.py`, `urls.py`, `asgi.py`, `wsgi.py`).
-- `DHT/` : application Django dédiée aux mesures DHT11 :
-  - `models.py` : modèle `Dht11` (`temperature`, `humidity`, `date`).
-  - `serializers.py` : serializer `DHT11serialize`.
-  - `api.py` : vues `Dlist` (`GET /list/`) et `Dhtviews` (`POST /post/`) avec déclenchement des alertes.
-  - `urls.py` : routes de l'application (`list/`, `post/`).
-  - `admin.py` : enregistrement du modèle `Dht11` dans `/admin/`.
-  - `tests.py` : tests unitaires mockés des seuils d'alerte (`20 °C`, `25 °C`, `30 °C`).
-- `.env.example` : modèle des variables d'environnement requises.
-- `requirements.txt` : dépendances Python du projet.
+- **Backend Django (`projet/`, `DHT/`) :**
+  - Authentification par session sur toutes les pages privées (`/`, `/dashboard/`, `/archivage/`) et API privées (`/api/dashboard/`, `/api/measurements/`, `/api/incidents/`).
+  - Trois rôles métier via groupes Django : `TECHNICIAN`, `MANAGER`, `CEO` (+ `OperatorProfile` pour `telegram_chat_id`).
+  - Modèles : `Refrigerator`, `Sensor`, `Measurement` (`source` `REAL` / `SIMULATION`), `Incident` (un incident `OPEN` par réfrigérateur et par `source`, gravité temporelle `>= 5 h` / `Moins de 5 h`), `Acknowledgment` (`1` par rôle et par incident), `Comment`, `Notification` et singleton `Reglages`.
+  - API capteur dédiée `POST /api/releves/` protégée par en-tête `X-API-Key` avec validation physique (`-50..100 °C`, `0..100 %`) et retour de la période (`periode: 1200` s). Anciens endpoints `/post/` et `/list/` conservés.
+  - Escalade des alertes par nombre de relevés hors plage (`1–3` Technicien, `4–6` Technicien + Manager, `>= 7` Technicien + Manager + CEO), à chaque relevé hors plage même après ACK, avec mode simulation (`Simulation`/`Simulé`) et option administrateur one-shot (`alertes_reelles`).
+- **Frontend (`DHT/templates/DHT/`, `DHT/static/DHT/`) :**
+  - Pages **Suivi** et **Archivage**, thème **clair / sombre**, badges `Simulation` / `Relevé reçu` / `Capteur hors ligne`, mini-courbe et temps écoulé, prévision IA (+15 min), ECharts (`1 h`, `6 h`, `24 h`, `7 j`, `Tout`, zoom, sélection de zone, stats de zone visible, export CSV et PNG), détail et journal des alertes.
+- **Capteur ESP8266 / ESP32 :** sketch Arduino fourni dans `arduino/coldchain_esp8266_dht11/coldchain_esp8266_dht11.ino`.
 
 ---
 
-## Technologies utilisées
-
-- **Python** (testé avec Python 3.14)
-- **Django** `6.1.3`
-- **Django REST Framework** `3.18.3`
-- **SQLite** (base de données locale `db.sqlite3`)
-- **python-dotenv** `1.2.4` (chargement des variables depuis `.env`)
-- **pyTelegramBotAPI** `4.37.1` (envoi des alertes Telegram)
-
----
-
-## Fonctionnalités
-
-- **Enregistrement des mesures (`POST /post/`)** : reçoit un JSON `{"temperature": 23.5, "humidity": 55.0}`, enregistre la mesure en base avec horodatage automatique (`date`) et retourne `HTTP 201 Created`.
-- **Consultation des mesures (`GET /list/`)** : retourne la liste complète des mesures au format `{"data": [...]}`.
-- **Alertes automatiques (`temperature > 25 °C`)** :
-  - Envoi d'un email via SMTP Gmail (`MAILERS` Django 6.1).
-  - Envoi d'un message Telegram via le bot configuré.
-  - Aucune alerte n'est envoyée si `temperature <= 25 °C`.
-- **Interface d'administration (`/admin/`)** : consultation des mesures enregistrées.
-
----
-
-## Installation et lancement (Windows PowerShell)
-
-### 1. Créer et activer l'environnement virtuel
+## Installation (Windows / Linux)
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-
-### 2. Installer les dépendances
-
-```powershell
 pip install -r requirements.txt
-```
-
-### 3. Configurer les variables d'environnement
-
-Copier `.env.example` vers `.env` à la racine du projet, puis renseigner vos valeurs :
-
-```powershell
 Copy-Item .env.example .env
 ```
 
-Variables disponibles dans `.env` :
+Renseigner les variables nécessaires dans `.env` (sans jamais commiter `.env`) :
+- `DJANGO_SECRET_KEY`, `SENSOR_API_KEY`, `SITE_BASE_URL`
+- `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` (mot de passe d'application Gmail)
+- `TELEGRAM_TOKEN`, `TELEGRAM_TECHNICIAN_CHAT_ID`, `TELEGRAM_MANAGER_CHAT_ID`, `TELEGRAM_CEO_CHAT_ID`
+- `DEMO_TECH_*`, `DEMO_MANAGER_*`, `DEMO_CEO_*` (mots de passe de démonstration lus uniquement depuis `.env`)
 
-```env
-DJANGO_SECRET_KEY=votre_cle_secrete_django
-EMAIL_HOST_USER=votre_adresse@gmail.com
-EMAIL_HOST_PASSWORD=votre_mot_de_passe_application_gmail
-TELEGRAM_TOKEN=votre_token_bot_telegram
-TELEGRAM_CHAT_ID=votre_chat_id_telegram
-```
-
-> **Note :** Si `DJANGO_SECRET_KEY` est laissé vide en développement local, une clé de secours par défaut est utilisée automatiquement. Ne partagez jamais votre fichier `.env`.
-
-### 4. Appliquer les migrations et créer un administrateur (optionnel)
+Appliquer les migrations puis lancer le serveur local :
 
 ```powershell
 python manage.py migrate
-python manage.py createsuperuser
-```
-
-### 5. Lancer le serveur Django
-
-En local uniquement :
-
-```powershell
 python manage.py runserver
 ```
 
-Ou accessible sur le réseau local (pour les tests avec un ESP8266 sur le même Wi-Fi) :
+---
 
-```powershell
-python manage.py runserver 0.0.0.0:8000
-```
+## Comptes et démonstration
+
+1. Créer les 3 comptes de démonstration (mots de passe lus depuis `.env`) :
+   ```powershell
+   python manage.py create_demo_accounts
+   ```
+2. Préparer automatiquement comptes, réglages (`2–8 °C`, `1200 s`, `mode_simulation=True`) et cycle simulé complet de `15` relevés :
+   ```powershell
+   python manage.py prepare_demo
+   ```
 
 ---
 
-## Endpoints disponibles
+## Intelligence artificielle (+15 min, modèle C1)
 
-| Méthode | URL | Description |
-| --- | --- | --- |
-| `GET` | `/list/` | Récupère toutes les mesures enregistrées (`{"data": [...]}`) |
-| `POST` | `/post/` | Enregistre une mesure (`temperature`, `humidity`) et déclenche les alertes si `temperature > 25` |
-| `GET` | `/admin/` | Interface d'administration Django |
+- Artefact conservé : `DHT/ml/rf_temp_15m_c1.joblib` (inférence en mémoire via `DHT/ml_service.py`, échelle adaptée en simulation `20 s = 20 min`).
+- Commande d'entraînement séparée (hors exécution web) :
+  ```powershell
+  python manage.py train_ia_c1 --csv chemin\vers\dataset.csv
+  ```
 
 ---
 
-## Vérification et tests
+## Déploiement HTTPS sur PythonAnywhere
+
+1. Utiliser un environnement virtuel **Python 3.13** (`pip install --no-cache-dir -r requirements.txt`).
+2. Configurer le fichier `.env` sur le serveur :
+   ```env
+   DJANGO_DEBUG=False
+   DJANGO_SECRET_KEY=<cle_aleatoire_>=50_caracteres>
+   DJANGO_ALLOWED_HOSTS=<utilisateur>.pythonanywhere.com
+   DJANGO_CSRF_TRUSTED_ORIGINS=https://<utilisateur>.pythonanywhere.com
+   DJANGO_HTTPS_ENABLED=True
+   DJANGO_SECURE_HSTS_SECONDS=0
+   ```
+3. Exécuter sur le serveur :
+   ```bash
+   python manage.py check --deploy
+   python manage.py migrate
+   python manage.py collectstatic
+   ```
+4. Dans l'onglet **Web** PythonAnywhere :
+   - pointer le fichier WSGI vers `projet.wsgi` en chargeant `.env` via `dotenv.load_dotenv(...)` ;
+   - configurer le mapping statique `/static/` → `/home/<utilisateur>/<projet>/staticfiles` ;
+   - activer **Force HTTPS**.
+
+---
+
+## Vérifications et tests automatisés
 
 ```powershell
 python manage.py check
-python manage.py test DHT -v 2
+python manage.py makemigrations --check --dry-run
+python manage.py test
 ```
-
-Les tests automatisés vérifient les cas `20 °C`, `25 °C` (aucune alerte) et `30 °C` (alerte Gmail + Telegram) à l'aide de mocks, sans envoyer de notifications réelles.

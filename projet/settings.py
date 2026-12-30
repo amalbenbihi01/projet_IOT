@@ -186,6 +186,9 @@ USE_TZ = True
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+LOGIN_URL = '/login/'
+LOGIN_REDIRECT_URL = '/'
+
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
@@ -215,8 +218,10 @@ TELEGRAM_TECHNICIAN_CHAT_ID = os.environ.get('TELEGRAM_TECHNICIAN_CHAT_ID', '')
 TELEGRAM_MANAGER_CHAT_ID = os.environ.get('TELEGRAM_MANAGER_CHAT_ID', '')
 TELEGRAM_CEO_CHAT_ID = os.environ.get('TELEGRAM_CEO_CHAT_ID', '')
 
-# Cold Chain — fréquence nominale d'envoi et modèle IA C1
+# Cold Chain — fréquence nominale d'envoi, clé API capteur et modèle IA C1
 MEASUREMENT_INTERVAL_MINUTES = _get_int_env('MEASUREMENT_INTERVAL_MINUTES', 20, min_value=1)
+SENSOR_API_KEY = (os.environ.get('SENSOR_API_KEY') or '').strip()
+SITE_BASE_URL = (os.environ.get('SITE_BASE_URL') or '').strip().rstrip('/')
 ML_MODEL_C1_PATH = BASE_DIR / 'DHT' / 'ml' / 'rf_temp_15m_c1.joblib'
 
 
